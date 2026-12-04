@@ -65,6 +65,7 @@ def preflight():
     assert rg_main.ragged_gather_v2.__wrapped__ is not None
     assert rg.ragged_gather_v2.__wrapped__ is not None
     ncells = sum(len(f) for _, _, f in GRID)
+    _selftest_attribute()
     print(f"preflight OK: {len(GRID)} (hidden,out) cells, {ncells} timed cells, "
           f"{len(GRID) * (2 + len(ARM_NS))} compiles")
     for h, out, _ in GRID:
@@ -117,6 +118,7 @@ def capture(arms, args, k_rounds, trace_dir):
     from nexus_kbench.timing import _dur_ps, _pick_plane_file
 
     names = list(arms)
+    dispatched = []
     with jax.profiler.trace(trace_dir):
         out = None
         for k in range(k_rounds):
@@ -125,6 +127,7 @@ def capture(arms, args, k_rounds, trace_dir):
                 order = order[::-1]
             for a in order:
                 out = arms[a](*args)
+                dispatched.append(a)
         jax.block_until_ready(out)
     data = jax.profiler.ProfileData.from_file(_pick_plane_file(trace_dir))
     plane = data.find_plane_with_name("/device:TPU:0")
@@ -138,10 +141,25 @@ def capture(arms, args, k_rounds, trace_dir):
         elif line.name == "XLA Ops":
             for e in line.events:
                 ops.append((e.start_ns, _dur_ps(e) / 1e6, e.name))
-    mods.sort()
-    starts = [m[0] for m in mods]
+    return attribute(mods, ops, dispatched, names, k_rounds)
+
+
+def attribute(mods, ops, dispatched, names, k_rounds):
+    """Assign module spans (start, us, seen_name) and op spans to arms.
+
+    One device, one stream: the k-th arm module span is the k-th dispatch.
+    Arms that build an identical program share one executable (and its
+    module name), so the name alone cannot attribute a span.
+    """
     import bisect
 
+    mods = sorted(mods)
+    assert len(mods) == len(dispatched), (len(mods), len(dispatched))
+    shared = {}
+    for (st, d, seen), a in zip(mods, dispatched):
+        shared.setdefault(a, set()).add(seen)
+    mods = [(st, d, a) for (st, d, _), a in zip(mods, dispatched)]
+    starts = [m[0] for m in mods]
     per = {a: {"module": [], "kernel": [], "other_ops": {}} for a in names}
     kern = {i: 0.0 for i in range(len(mods))}
     for s, d, nm in ops:
@@ -161,7 +179,30 @@ def capture(arms, args, k_rounds, trace_dir):
     missing = [a for a in names if len(per[a]["module"]) != k_rounds]
     assert not missing, ("module spans per arm != rounds", missing,
                          {a: len(per[a]["module"]) for a in names})
+    for a in names:
+        per[a]["executable_of"] = sorted(shared.get(a, ()))
     return per
+
+
+def _selftest_attribute():
+    # pod failure 20261204-201134-rg2-surface: n1/n2 reused pr/main executables
+    names = ["main", "pr", "n1", "n2"]
+    seen = {"main": "main", "pr": "pr", "n1": "pr", "n2": "main"}
+    dispatched, mods, ops, t = [], [], [], 0
+    for k in range(4):
+        order = names[k % 4:] + names[:k % 4]
+        for a in (order[::-1] if k % 2 else order):
+            dispatched.append(a)
+            us = {"main": 10.0, "pr": 5.0, "n1": 5.5, "n2": 9.5}[a]
+            mods.append((t, us, seen[a]))
+            ops.append((t + 1, us - 1, "sc_ragged_gather_v2"))
+            ops.append((t + 2, 0.5, "slice.1 = bf16[] slice()"))
+            t += 100
+    per = attribute(mods, ops, dispatched, names, 4)
+    assert per["n1"]["module"] == [5.5] * 4, per["n1"]
+    assert per["n2"]["kernel"] == [8.5] * 4, per["n2"]
+    assert per["n1"]["executable_of"] == ["pr"], per["n1"]
+    assert list(per["main"]["other_ops"]) == ["slice.1"], per["main"]
 
 
 def main():
@@ -243,6 +284,7 @@ def main():
                                reps=len(r["module"]), basis="module",
                                other_ops={k: statistics.median(v) for k, v in
                                           r["other_ops"].items()},
+                               executable_of=r["executable_of"],
                                **meta)
                     jl.write(json.dumps(row) + "\n")
                 jl.flush()
