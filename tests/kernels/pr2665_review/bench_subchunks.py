@@ -54,6 +54,20 @@ for out in (1280, 2560, 5120, 7680, 10240, 46080):  # Qwen3.5 topk=10 shapes
 ARM_NS = (1, 2, 3, 4)
 
 
+def select_cells(grid, spec):
+    want = {}
+    for item in spec.split(","):
+        parts = item.split(":")
+        fr = tuple(float(f) for f in parts[2].split("/")) if len(parts) > 2 else None
+        want[(int(parts[0]), int(parts[1]))] = fr
+    out = []
+    for h, o, fracs in grid:
+        if (h, o) in want:
+            out.append((h, o, want[(h, o)] or fracs))
+    assert len(out) == len(want), (spec, out)
+    return out
+
+
 def preflight():
     expect = {1024: 1, 4096: 1, 4608: 3, 5120: 2, 5632: 1, 6144: 4, 7680: 3,
               8192: 4, 15872: 1, 46080: 3, 10240: 4, 4500: 4}
@@ -66,6 +80,9 @@ def preflight():
     assert rg.ragged_gather_v2.__wrapped__ is not None
     ncells = sum(len(f) for _, _, f in GRID)
     _selftest_attribute()
+    _selftest_retry()
+    assert select_cells(GRID, "7168:8192:1.0,4096:46080") == [
+        (7168, 8192, (1.0,)), (4096, 46080, (0.125, 0.2, 1.0))]
     print(f"preflight OK: {len(GRID)} (hidden,out) cells, {ncells} timed cells, "
           f"{len(GRID) * (2 + len(ARM_NS))} compiles")
     for h, out, _ in GRID:
@@ -131,6 +148,8 @@ def capture(arms, args, k_rounds, trace_dir):
         jax.block_until_ready(out)
     data = jax.profiler.ProfileData.from_file(_pick_plane_file(trace_dir))
     plane = data.find_plane_with_name("/device:TPU:0")
+    if plane is None:
+        raise NoDevicePlane(trace_dir)
     mods, ops = [], []
     for line in plane.lines:
         if line.name == "XLA Modules":
@@ -184,6 +203,44 @@ def attribute(mods, ops, dispatched, names, k_rounds):
     return per
 
 
+class NoDevicePlane(RuntimeError):
+    """A capture came back without /device:TPU:0 (seen once on a dense cell)."""
+
+
+def with_retry(fn, tries=3):
+    for i in range(tries):
+        try:
+            return fn()
+        except NoDevicePlane as e:
+            print(f"  capture without a device plane ({e}); retry {i + 1}",
+                  flush=True)
+    raise NoDevicePlane(f"{tries} captures without a device plane")
+
+
+def _capture_in_tmp(arms, args, rounds, out):
+    with tempfile.TemporaryDirectory(dir=out) as td:
+        return capture(arms, args, rounds, td)
+
+
+def _selftest_retry():
+    # pod failure 20261204-202519-rg2-surface2: h7168 out8192 frac1.0 capture had no plane
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) < 2:
+            raise NoDevicePlane("stub")
+        return "ok"
+
+    assert with_retry(flaky) == "ok" and len(calls) == 2
+    try:
+        with_retry(lambda: (_ for _ in ()).throw(NoDevicePlane("x")), tries=2)
+    except NoDevicePlane:
+        pass
+    else:
+        raise AssertionError("with_retry swallowed a persistent failure")
+
+
 def _selftest_attribute():
     # pod failure 20261204-201134-rg2-surface: n1/n2 reused pr/main executables
     names = ["main", "pr", "n1", "n2"]
@@ -211,6 +268,8 @@ def main():
     p.add_argument("--rounds", type=int, default=12)
     p.add_argument("--captures", type=int, default=2)
     p.add_argument("--quick", action="store_true")
+    p.add_argument("--only", default="",
+                   help="cells h:out or h:out:frac/frac, comma-separated")
     a = p.parse_args()
     if os.environ.get("NEXUS_PREFLIGHT") == "1":
         preflight()
@@ -231,6 +290,8 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     jl = open(os.path.join(a.out, "surface.jsonl"), "a")
     grid = GRID[:3] if a.quick else GRID
+    if a.only:
+        grid = select_cells(grid, a.only)
     arms = make_arms()
     key = jax.random.key(0)
     xs = {}
@@ -270,8 +331,8 @@ def main():
                     fn(*args)
             jax.block_until_ready(fn(*args))
             for c in range(a.captures):
-                with tempfile.TemporaryDirectory(dir=a.out) as td:
-                    per = capture(arms, args, a.rounds, td)
+                per = with_retry(
+                    lambda: _capture_in_tmp(arms, args, a.rounds, a.out))
                 for name, r in per.items():
                     n = {"main": n_main, "pr": n_pr}.get(name) or int(name[1:])
                     rows = cdiv(end, B * n) * B * n
