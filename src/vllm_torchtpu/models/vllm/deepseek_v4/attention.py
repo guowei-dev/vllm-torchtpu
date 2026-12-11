@@ -44,7 +44,6 @@ from vllm_torchtpu.kernels.deepseek_v4.o_projection import (
 )
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_attention_op import (  # noqa: E501
     BATCH_AXIS,
-    VllmDeepseekSparseSWABackend,
     VllmDeepseekV4SWACache,
     _attention_csa,
     _attention_hca,
@@ -55,7 +54,6 @@ from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_compressor 
 )
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_indexer import (
     VllmDeepseekV4Indexer,
-    static_verify_q_len,
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
@@ -148,8 +146,6 @@ class VllmDeepseekV4MLAAttention(
 ):
     """Sparse MLA attention on TPU, over the SWA and compressed-KV caches."""
 
-    backend_cls = DeepseekV4TPUAttentionBackend
-    swa_backend_cls = VllmDeepseekSparseSWABackend
     # Set with object.__setattr__ in __init__ to avoid registering a submodule.
     mla_attn: VllmDeepseekV4MLAAttention
     # Set to True on DSpark draft layers; read with getattr(..., False).
@@ -370,11 +366,6 @@ class VllmDeepseekV4MLAAttention(
         # layers -- DSparkDeepseekV4ForCausalLM (DSV4 DSpark). Absent the
         # attribute a layer stays causal, so target layers are unaffected.
         non_causal = bool(getattr(self, "non_causal_multi_token_decode", False))
-        # Speculative verify windows (1 + K tokens) get the kernels' static
-        # query-length pass; the runner places them in the request
-        # distribution's middle segment. Draft layers need it too: their
-        # context-KV insert runs on the target's verify metadata.
-        verify_q_len = static_verify_q_len(vllm_config)
 
         wrapped_fn = functools.partial(
             _attention_csa if is_csa else _attention_hca,
@@ -384,7 +375,6 @@ class VllmDeepseekV4MLAAttention(
             swa_only=swa_only,
             two_caches_same_buffer=two_caches_same_buffer,
             non_causal_block=non_causal,
-            verify_q_len=verify_q_len,
         )
 
         op_type = "swa" if swa_only else ("csa" if is_csa else "hca")
@@ -395,7 +385,6 @@ class VllmDeepseekV4MLAAttention(
             f"_p{logical_page_size}"
             f"{'_aliased' if two_caches_same_buffer else ''}"
             f"{'_ncb' if non_causal else ''}"
-            f"{f'_vq{verify_q_len}' if verify_q_len else ''}"
             f"{'' if built_from_real_caches else '_prof'}"
         )
 
@@ -540,15 +529,6 @@ class VllmDeepseekV4MLAAttention(
         """Apply scaling RoPE to decoupled key states."""
         return self.kv_rope_op(kv, positions, self.mla_attn.rotary_emb.cos_sin_cache)
 
-    def _project_q_rope(
-        self, qr: torch.Tensor, positions: torch.Tensor
-    ) -> torch.Tensor:
-        """Query heads with q-RMSNorm and RoPE: [num_tokens, heads, head_dim]."""
-        q = self.wq_b(qr).view(
-            qr.shape[0], self.mla_attn.n_local_heads, self.mla_attn.head_dim
-        )
-        return self.qnorm_rope(q, positions)
-
     def attention_impl(
         self,
         hidden_states: torch.Tensor,
@@ -559,7 +539,10 @@ class VllmDeepseekV4MLAAttention(
         out: torch.Tensor | None,
     ) -> torch.Tensor:
         """Execute indexing, state compression, and kernel attention dispatch."""
-        q = self._project_q_rope(qr, positions)
+        q = self.wq_b(qr).view(
+            qr.shape[0], self.mla_attn.n_local_heads, self.mla_attn.head_dim
+        )
+        q = self.qnorm_rope(q, positions)
         kv = self.kv_rope(kv, positions)
 
         topk_indices = None
@@ -853,7 +836,7 @@ class VllmDeepseekV4MLAAttention(
             f"{self.prefix}.wo_a: rotary_dim {rotary_dim} must be even and at most 128."
         )
 
-    def _o_proj(self, o: torch.Tensor | Any, positions: torch.Tensor) -> torch.Tensor:
+    def _o_proj(self, o: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         """Apply inverse RoPE and low-rank output projections wo_a and wo_b."""
         # The kernel folds the inverse RoPE, the activation quantization and
         # the per-group `wo_a` matmul into one pass.

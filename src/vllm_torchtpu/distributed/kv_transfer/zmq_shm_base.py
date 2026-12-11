@@ -1,16 +1,4 @@
-# Copyright 2025 Google LLC
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-License-Identifier: Apache-2.0
 """
 ZmqShmKvConnectorBase: P/D disaggregated serving over a per-host SharedMemory
 pool plus ZMQ ROUTER/DEALER coordination.
@@ -765,9 +753,9 @@ class ZmqShmKvConnectorBase:
     def _coord_attach_shm_with_retry(self, spec: Any, name: str) -> Any:
         """Non-rank-0 ranks may race ahead of rank 0. Poll the shm name a
         few seconds before giving up."""
-        deadline = time.time() + 30.0
+        deadline = time.perf_counter() + 30.0
         last_err: Exception | None = None
-        while time.time() < deadline:
+        while time.perf_counter() < deadline:
             try:
                 return self._pool_attach(spec, name)
             except FileNotFoundError as e:
@@ -1034,7 +1022,7 @@ class ZmqShmKvConnectorBase:
                 send_holders = [
                     f"uuid={u} req={e.req_id} "
                     f"acked={e.pull_acked} "
-                    f"exp_in={max(0.0, e.expiration_time - time.time()):.1f}s"
+                    f"exp_in={max(0.0, e.expiration_time - time.perf_counter()):.1f}s"
                     for u, e in self._coord_send.items()
                 ]
                 recv_holders = [
@@ -1109,11 +1097,11 @@ class ZmqShmKvConnectorBase:
             req_id,
             uuid,
         )
-        deadline = time.time() + timeout
+        deadline = time.perf_counter() + timeout
         info: tuple[int, int, list[int]] | None = None
         with self._worker_pending_stage_cv:
             while uuid not in self._worker_pending_stage:
-                rem = deadline - time.time()
+                rem = deadline - time.perf_counter()
                 if rem <= 0:
                     logger.warning(
                         "TPUConnectorWorker(%d) rank%d --> stage_inline timeout "
@@ -1244,9 +1232,9 @@ class ZmqShmKvConnectorBase:
                 py_fut = self._coord_stage_waiter_pool.submit(
                     self._coord_stage_wait_worker, entry
                 )
-                in_flight.append((time.time() + timeout_s, entry, py_fut))
+                in_flight.append((time.monotonic() + timeout_s, entry, py_fut))
             if in_flight:
-                now = time.time()
+                now = time.monotonic()
                 kept: list[tuple[float, _StageInFlight, Any]] = []
                 for deadline, ent, fut in in_flight:
                     if fut.done():
@@ -1578,10 +1566,10 @@ class ZmqShmKvConnectorBase:
                     time.time(),
                 )
                 sock.send_multipart([_MSG_PULL, uuid_bytes, req_blocks_pickle])
-                deadline = time.time() + timeout_s
+                deadline = t0 + timeout_s
                 frames = None
-                while time.time() < deadline:
-                    remaining_ms = max(1, int((deadline - time.time()) * 1000))
+                while time.perf_counter() < deadline:
+                    remaining_ms = max(1, int((deadline - time.perf_counter()) * 1000))
                     if sock.poll(timeout=min(remaining_ms, 1000)) != 0:
                         # copy=False returns zmq.Frame objects whose
                         # .buffer is a readonly memoryview into the ZMQ
@@ -2031,10 +2019,10 @@ class ZmqShmKvConnectorBase:
         or None for skip/timeout. The dict stores None as a sentinel set
         by LOAD_SKIP, so we can tell "skip" apart from "not there yet" by
         presence."""
-        deadline = time.time() + timeout
+        deadline = time.perf_counter() + timeout
         with self._worker_pending_load_cv:
             while uuid not in self._worker_pending_load:
-                rem = deadline - time.time()
+                rem = deadline - time.perf_counter()
                 if rem <= 0:
                     return None
                 self._worker_pending_load_cv.wait(timeout=rem)
@@ -2456,9 +2444,9 @@ class ZmqShmKvConnectorBase:
         # n_channels parallel PULLs the race window is n_channels-fold more
         # likely to fire, so this backoff is required for correctness.
         timeout = dist_utils.get_p2p_wait_pull_timeout()
-        deadline = time.time() + timeout
+        deadline = time.perf_counter() + timeout
         entry = None
-        while time.time() < deadline:
+        while time.perf_counter() < deadline:
             with self._coord_lock:
                 entry = self._coord_send.get(uuid)
                 if entry is not None:
@@ -2466,7 +2454,7 @@ class ZmqShmKvConnectorBase:
                     # Do not let the expiration sweeper release it while this
                     # channel is waiting for staging or queued to send.
                     entry.expiration_time = max(
-                        entry.expiration_time, time.time() + timeout
+                        entry.expiration_time, time.perf_counter() + timeout
                     )
             if entry is not None:
                 break
@@ -2487,7 +2475,7 @@ class ZmqShmKvConnectorBase:
         # n_channels=tp_size (the default) this means each channel waits
         # for exactly one rank.
         for r in ranks_on_channel:
-            rem = max(0.0, deadline - time.time())
+            rem = max(0.0, deadline - time.perf_counter())
             if r >= len(entry.staged_events):
                 # Defensive: should never happen because tp_size sizes the
                 # vector at construction. Fall back to global wait.
@@ -2516,7 +2504,9 @@ class ZmqShmKvConnectorBase:
                 )
                 return None
         with self._coord_lock:
-            entry.expiration_time = max(entry.expiration_time, time.time() + timeout)
+            entry.expiration_time = max(
+                entry.expiration_time, time.perf_counter() + timeout
+            )
             stage_failed = entry.stage_failed
         if stage_failed:
             # Some rank's stage waiter aborted (timeout or wait() raised).
@@ -2625,7 +2615,7 @@ class ZmqShmKvConnectorBase:
         while not self._stop_event.is_set():
             if self._stop_event.wait(timeout=1.0):
                 return
-            now = time.time()
+            now = time.perf_counter()
             expired: list[int] = []
             with self._coord_lock:
                 for uuid, entry in list(self._coord_send.items()):

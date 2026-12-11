@@ -14,15 +14,14 @@
 # limitations under the License.
 
 # The report a nightly or release-tag build ends with, once its suites have
-# run: the support matrix for each TPU generation, committed (with soft-failed
-# stages still shown as ❌ Failing); a failure if any non-soft_fail model or
-# feature stage failed; and, on a main nightly where every non-soft_fail model
-# or feature stage and every nightly tests-lane step passed, the vLLM /
-# vllm-torchtpu commit pair recorded as verified.
+# run: the support matrix for each TPU generation, committed; a failure if any
+# model or feature failed; and, on a main nightly where every model, feature
+# and nightly tests-lane step passed, the vLLM / vllm-torchtpu commit pair
+# recorded as verified.
 #
-# Only the scheduled nightly pushes: its schedule sets KUBE_OWNS_NIGHTLY=1, and
-# a manual or validation build with NIGHTLY=1 leaves it unset so it never
-# commits.
+# Only the fleet that owns the nightly pushes: bare metal, or kube once its
+# schedule sets KUBE_OWNS_NIGHTLY=1 (with the bare-metal schedule off), so the
+# two never both commit. CI_FLEET comes from the step's env.
 set -euo pipefail
 
 SCRIPTS="$(dirname "${BASH_SOURCE[0]}")"
@@ -31,20 +30,22 @@ meta() {
   buildkite-agent meta-data get "$1" --default "$2"
 }
 
-# Every cpu/tests-lane step a nightly runs (every key but `(PR)` steps) passed.
+# Every tests-lane step a nightly runs (every key but the (PR) ones') passed.
 # A step the report did not wait for may have no outcome yet, which counts as
-# not passed: a nightly test missing from the step's depends_on can stop a pair
-# being recorded, never let one through.
+# not passed: a nightly test missing from the step's depends_on can stop a
+# pair being recorded, never let one through.
 tests_lane_passed() {
-  local files=(".buildkite/pipeline_cpu.yml" ".buildkite/pipeline_tests.yml")
-  local key outcome passed=true
+  local file=".buildkite/pipeline_tests.yml" key outcome passed=true
+  if [[ "${CI_FLEET:-bare}" == "kube" ]]; then
+    file=".buildkite/pipeline_tests_kube.yml"
+  fi
   while IFS= read -r key; do
     outcome=$(buildkite-agent step get outcome --step "${key}" 2>/dev/null || true)
     echo "tests lane ${key}: ${outcome:-no outcome}"
     if [[ "${outcome}" != "passed" ]]; then
       passed=false
     fi
-  done < <(grep -hoE '^[[:space:]]*key:[[:space:]]*"?[A-Za-z0-9_-]+' "${files[@]}" | sed -E 's/.*key:[[:space:]]*"?//' | grep -v '_pr$')
+  done < <(grep -oE '^[[:space:]]*key:[[:space:]]*"?[A-Za-z0-9_-]+' "${file}" | sed -E 's/.*key:[[:space:]]*"?//' | grep -v '_pr$')
   [[ "${passed}" == true ]]
 }
 
@@ -62,9 +63,9 @@ for tpu in v6e v7x; do
 done
 
 owns_nightly=true
-if [[ "${KUBE_OWNS_NIGHTLY:-0}" != "1" ]]; then
+if [[ "${CI_FLEET:-bare}" == "kube" && "${KUBE_OWNS_NIGHTLY:-0}" != "1" ]]; then
   owns_nightly=false
-  echo "--- Not the scheduled nightly (KUBE_OWNS_NIGHTLY unset): nothing is pushed"
+  echo "--- Kube does not own the nightly (KUBE_OWNS_NIGHTLY unset): nothing is pushed"
 fi
 main_nightly=false
 if [[ "${NIGHTLY:-0}" == "1" && "${BUILDKITE_BRANCH:-}" == "main" ]]; then

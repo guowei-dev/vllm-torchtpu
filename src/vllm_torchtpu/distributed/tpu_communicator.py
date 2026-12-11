@@ -5,12 +5,6 @@
 # You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
 """TPU device communicator for EP across data-parallel engines.
 
 Dispatch gathers tokens across DP ranks that share the same TP rank. Combine
@@ -26,8 +20,6 @@ from vllm.distributed.device_communicators.base_device_communicator import (
     DeviceCommunicatorBase,
 )
 from vllm.distributed.parallel_state import get_dp_group, get_ep_group
-
-from vllm_torchtpu.distributed.hier_reduce_scatter import moe_combine_reduce_scatter
 
 
 class TpuNullAll2AllManager(All2AllManagerBase):
@@ -92,4 +84,4 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
         group = self._moe_group(is_sequence_parallel)
         if group is None:
             return hidden_states
-        return moe_combine_reduce_scatter(group, hidden_states)
+        return group.reduce_scatter(hidden_states, dim=0)

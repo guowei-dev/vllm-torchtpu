@@ -19,17 +19,14 @@ from vllm.model_executor.models.interfaces import (
     SupportsEncoderCudaGraph,
     supports_encoder_cudagraph,
 )
-from vllm.v1.worker.encoder_cudagraph import (
-    CaptureAxisKeys,
-    EncoderCudaGraphManager,
-)
+from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
 
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.mm_video_chunking import (
     embed_multimodal_chunked,
     get_video_chunk_patch_size,
 )
-from vllm_torchtpu.utils import align_to, synchronize_tensors
+from vllm_torchtpu.utils import synchronize_tensors
 
 logger = init_logger(__name__)
 
@@ -104,8 +101,6 @@ class MMEncoderManager(EncoderCudaGraphManager):
             # maybe_create_mm_encoder_manager checks supports_encoder_cudagraph.
             model=cast(SupportsEncoderCudaGraph, vllm_model),
         )
-        if self._capture_axes:
-            raise ValueError("TPU encoder budget templates do not support capture axes")
 
         encoder_use_dp = getattr(vllm_model, "use_data_parallel", None)
         if isinstance(encoder_use_dp, bool):
@@ -116,39 +111,20 @@ class MMEncoderManager(EncoderCudaGraphManager):
 
         # Create dummy input templates for every budget size and path directly
         # from self.path_token_budgets prepared by EncoderCudaGraphManager.
-        # Built without autograd and detached: some templates derive from or
-        # return parameters directly (e.g. Kimi-K3's `pos_embeds`), and a
-        # template that requires grad is a different Dynamo guard than the
-        # `no_grad` replay inputs, so replays that bypass the template would
-        # recompile every budget.
-        with torch.no_grad():
-            self.budget_templates: dict[str, dict[int, dict[str, torch.Tensor]]] = {}
-            for path, budgets in self.path_token_budgets.items():
-                templates: dict[int, dict[str, torch.Tensor]] = {}
-                for budget in budgets:
-                    if budget <= 0:
-                        continue
-                    capture = self.model.prepare_encoder_cudagraph_capture_inputs(
-                        budget,
-                        self.max_batch_size,
-                        self.max_frames_per_batch,
-                        self.device,
-                        self.dtype,
-                        path=path,
-                    )
-                    templates[budget] = {
-                        key: (
-                            val.detach()
-                            if isinstance(val, torch.Tensor) and val.requires_grad
-                            else val
-                        )
-                        for key, val in capture.values.items()
-                    }
-                self.budget_templates[path] = templates
-        # CUDA graph metadata owns CUDA replay buffers. Track XLA warmup
-        # separately rather than storing template dicts in that upstream map.
-        self.compiled_budgets: dict[str, set[int]] = {
-            path: set() for path in self.path_token_budgets
+        self.budget_templates: dict[str, dict[int, dict[str, torch.Tensor]]] = {
+            path: {
+                budget: self.model.prepare_encoder_cudagraph_capture_inputs(
+                    budget,
+                    self.max_batch_size,
+                    self.max_frames_per_batch,
+                    self.device,
+                    self.dtype,
+                    path=path,
+                ).values
+                for budget in budgets
+                if budget > 0
+            }
+            for path, budgets in self.path_token_budgets.items()
         }
 
         # We compile the forward pass function using the TPU backend.
@@ -179,7 +155,7 @@ class MMEncoderManager(EncoderCudaGraphManager):
 
         for key, tmpl in template.items():
             src = replay_values.get(key)
-            if src is None or tmpl is None:
+            if src is None:
                 padded[key] = tmpl
                 continue
 
@@ -190,10 +166,8 @@ class MMEncoderManager(EncoderCudaGraphManager):
                 continue
 
             if src.shape == tmpl.shape:
-                # Already perfectly bucket-sized. Detach if needed so the
-                # input matches the template's requires_grad=False guard.
-                src = src.to(device=tmpl.device)
-                padded[key] = src.detach() if src.requires_grad else src
+                # Already perfectly bucket-sized
+                padded[key] = src.to(device=tmpl.device)
                 continue
 
             padding_logic = self.config.padding_logics.get(
@@ -205,15 +179,8 @@ class MMEncoderManager(EncoderCudaGraphManager):
         return padded
 
     @torch.no_grad()
-    def _capture_budget_graph(
-        self,
-        token_budget: int,
-        path: str = "default",
-        axis_keys: CaptureAxisKeys = (),
-    ) -> None:
+    def _capture_budget_graph(self, token_budget: int, path: str = "default") -> None:
         """Primes the XLA cache for a specific budget bucket."""
-        if axis_keys:
-            raise ValueError("TPU encoder budget templates do not support capture axes")
         template = self.budget_templates[path][token_budget]
 
         # Pass a copy of template so models calling values.pop() don't mutate
@@ -221,7 +188,7 @@ class MMEncoderManager(EncoderCudaGraphManager):
         try:
             out = self._compiled_budget_forward(dict(template), path=path)
             synchronize_tensors(out, wait=True)
-            self.compiled_budgets[path].add(token_budget)
+            self._get_graph_set(path)[token_budget] = template
         except Exception as e:
             logger.warning(
                 "[mm_encoder_manager] Failed to precompile vision encoder "
@@ -237,13 +204,10 @@ class MMEncoderManager(EncoderCudaGraphManager):
         mm_kwargs: dict[str, Any],
         token_budget: int,
         path: str = "default",
-        axis_keys: CaptureAxisKeys = (),
         *,
         allow_eager_fallback: bool = True,
     ) -> torch.Tensor | None:
         """Pads actual inputs and runs the compiled XLA graph."""
-        if axis_keys:
-            raise ValueError("TPU encoder budget templates do not support capture axes")
         num_items = len(self._get_item_specs(mm_kwargs))
         if (
             path not in self.budget_templates
@@ -357,9 +321,9 @@ class MMEncoderManager(EncoderCudaGraphManager):
             if step < len(batches):
                 assert mm_kwargs is not None
                 indices, _ = batches[step]
-                kwargs, axis_keys = self._select_items(mm_kwargs, indices)
+                kwargs = self._select_items(mm_kwargs, indices)
                 output = self._run_budget_graph(
-                    kwargs, budget, axis_keys=axis_keys, allow_eager_fallback=False
+                    kwargs, budget, allow_eager_fallback=False
                 )
                 assert output is not None
                 self.model.postprocess_encoder_output(
@@ -386,30 +350,6 @@ class MMEncoderManager(EncoderCudaGraphManager):
             )
         return local_outputs
 
-    def _dp_gather(
-        self,
-        local_outputs: list[torch.Tensor],
-        per_item_out_tokens: list[int],
-        image_rank_assignment: list[int],
-        images_per_rank: list[int],
-        max_output_tokens_per_rank: int,
-    ) -> list[torch.Tensor]:
-        """Gather encoder DP outputs at the same point on every TP rank.
-
-        Each rank encodes a different share of the images, and upstream's
-        gather leaves its input and output deferred, so ranks can execute the
-        all-gather at different points among their collectives.
-        ``_gather_dp_outputs`` materializes the input before the all-gather
-        and the output right after it.
-        """
-        return self._gather_dp_outputs(
-            local_outputs,
-            per_item_out_tokens,
-            image_rank_assignment,
-            images_per_rank,
-            max_output_tokens_per_rank,
-        )
-
     def _gather_dp_outputs(
         self,
         local_outputs: list[torch.Tensor],
@@ -420,8 +360,6 @@ class MMEncoderManager(EncoderCudaGraphManager):
     ) -> list[torch.Tensor]:
         from vllm.distributed.parallel_state import get_tp_group
 
-        # Each new all-gather size compiles on every rank; budgets bound the sizes.
-        max_tokens = self._gather_slot_tokens(max_tokens)
         padded = torch.zeros(
             (max_tokens, self.config.out_hidden_size),
             device=self.device,
@@ -445,43 +383,11 @@ class MMEncoderManager(EncoderCudaGraphManager):
             start += count
         return [outputs[index] for index in range(len(tokens))]
 
-    def _gather_slot_tokens(self, max_tokens: int) -> int:
-        """Per-rank slot size of the encoder-DP all-gather for `max_tokens`.
-
-        The smallest token budget that fits, or, past the largest budget (one
-        rank encoding several large items), the next multiple of it. Startup
-        warms multiples up to ``max_step_tokens`` via
-        ``precompile_vision_encoder``; any larger unscheduled multiple compiles
-        on first use.
-        """
-        budget = self._find_smallest_fitting_budget_given_tokens(max_tokens)
-        if budget is not None:
-            return budget
-        return align_to(max_tokens, self.token_budgets[-1])
-
-    def precompile_vision_encoder(self, max_step_tokens: int = 0) -> None:
-        """Prime the XLA compilation cache for all configured token budgets.
-
-        Under encoder data parallelism, also warms the all-gather for every
-        token budget and, when ``max_step_tokens`` exceeds the largest budget,
-        each reachable multiple of the largest budget up to ``max_step_tokens``.
-        """
+    def precompile_vision_encoder(self) -> None:
+        """Prime the XLA compilation cache for all configured token budgets."""
         for path, templates in self.budget_templates.items():
             for budget in templates:
                 self._capture_budget_graph(budget, path=path)
-        if self.use_dp:
-            largest = self.token_budgets[-1]
-            slots = list(self.token_budgets)
-            if max_step_tokens > largest:
-                slots.extend(
-                    range(
-                        2 * largest,
-                        align_to(max_step_tokens, largest) + 1,
-                        largest,
-                    )
-                )
-            for slot in slots:
-                self._gather_dp_outputs([], [], [], [], slot)
 
 
 def maybe_create_mm_encoder_manager(
@@ -506,8 +412,5 @@ def maybe_create_mm_encoder_manager(
     if not vllm_config.compilation_config.cudagraph_mm_encoder:
         return None
     if not supports_encoder_cudagraph(vllm_model):
-        return None
-    if vllm_model.get_encoder_cudagraph_config().capture_axes:
-        logger.info("Using eager encoding for a model with encoder capture axes.")
         return None
     return MMEncoderManager(vllm_config, device, vllm_model)

@@ -1,21 +1,7 @@
-# Copyright 2026 Google LLC
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-License-Identifier: Apache-2.0
 
 from dataclasses import dataclass
 from typing import Any
-
-from vllm_torchtpu import envs
 
 
 @dataclass(frozen=True)
@@ -93,11 +79,6 @@ class PcpStaticSupportValidator:
                 "cp_kv_cache_interleave_size to be a multiple of 128, "
                 f"got {config.interleave_size}."
             )
-        if envs.USE_TPU_PCP_MANAGER:
-            # TODO(weiyulin): Once we merge two PCP paths, we will validate
-            # in one place. For now, PcpManager.from_vllm_config validates the
-            # config in the workers.
-            return config
         if not config.enabled:
             return config
 

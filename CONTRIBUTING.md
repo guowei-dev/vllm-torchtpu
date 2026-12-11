@@ -30,9 +30,7 @@ Create signed commits using `git commit -s`, which automatically appends the tra
 Signed-off-by: Your Name <your.email@example.com>
 ```
 
-> [!TIP]
-> **Automatic Sign-Off in IDEs**:
->
+> [!TIP] Automatic Sign-Off in IDEs
 > * **VS Code**: Enable `Git: Always Sign Off` (`git.alwaysSignOff: true`) in your settings.
 > * **PyCharm**: In the Commit window, enable `Sign-off commit`.
 
@@ -82,8 +80,8 @@ VLLM_TARGET_DEVICE="empty" pip install \
 If you are developing or debugging vLLM core in tandem with `vllm-torchtpu`:
 
 ```bash
-# Clone matching vLLM version (e.g. v0.33.0)
-git clone --depth 1 --branch v0.33.0 https://github.com/vllm-project/vllm.git ../vllm
+# Clone matching vLLM version (e.g. v0.29.0)
+git clone --depth 1 --branch v0.29.0 https://github.com/vllm-project/vllm.git ../vllm
 
 # Install in editable mode without overwriting dependencies
 VLLM_TARGET_DEVICE="empty" uv pip install --no-deps -e ../vllm
@@ -130,9 +128,6 @@ The project source is organized under `src/vllm_torchtpu/`:
   * `core/`: JAX-side numerical, attention metadata, and layout logic.
   * `adapter/`: Torch/vLLM-facing adapter layer (quantization methods, custom op bridges, attention backends).
 * `kernels/`: JAX and Pallas custom hardware kernels for TPU.
-* `megakernel/`: A whole decoder step as one Pallas kernel.
-  * `core/`: The framework-free megakernel library (modules, pools, collectives, profiles) and its runtime contract (`megakernel/core/runtime/contract.py`, the types a megakernel model folder declares). JAX and Pallas only, like `kernels/`; it never imports `adapter/`.
-  * `adapter/`: The torch / vLLM bridge for megakernel model folders: config and plugin loading, the views of the runner a plugin reads, startup guards and agreements, and the driver the runner calls each step.
 * `models/`: Model implementations and architectures supported on TPU (e.g., Llama, Qwen, DeepSeek).
 * `spec_decode/`: Speculative decoding engines (Draft models, Jump decoding, GaaD).
 * `offload/`: KV cache offload subsystems (Raiden store connector, block-major memory layouts).
@@ -159,8 +154,6 @@ Tests requiring physical TPU hardware run in Buildkite CI.
   gh pr edit <PR_NUMBER> --add-label ready
   ```
 
-* **New commits**: On a PR from a branch in this repository, every push runs TPU CI again while the label is on. On a PR from a fork, TPU CI runs only when the label is added: each push, including a rebase or a merge of `main`, takes it off, and a code owner adds it again after looking at the new commits.
-
 * **On-call fixes**: A PR that fixes a broken main or nightly build can also take the `oncall-fix` label. Its TPU jobs then run ahead of every other build, including builds of `main`. Adding the label starts a new build and cancels the queued one. Use it only for on-call fixes.
 
 ---
@@ -171,7 +164,7 @@ Tests requiring physical TPU hardware run in Buildkite CI.
 When opening a pull request, please select the appropriate category prefix from the PR template (`[Bugfix]`, `[Core]`, `[Kernel]`, `[Model]`, `[Frontend]`, `[CI/Build]`, `[Doc]`, `[Misc]`) and complete the description and test plan checklists.
 
 ### Reviewer Routing
-GitHub automatically requests reviews from the owners in `.github/CODEOWNERS` of the files a PR changes, and a PR needs an approval from a code owner of each area it touches before it can merge.
+GitHub Actions automatically matches changed files against `.github/CODEOWNERS` and requests reviews from the appropriate area owners upon PR creation.
 
 ---
 
@@ -186,9 +179,9 @@ We welcome the responsible use of AI tools to enhance engineering productivity, 
 
 ```text
 Signed-off-by: Your Name <your.email@example.com>
-Co-authored-by: Claude <noreply@anthropic.com>
-Co-authored-by: GitHub Copilot <noreply@github.com>
-Co-authored-by: Antigravity <noreply@google.com>
+Co-authored-by: Claude <claude@anthropic.com>
+Co-authored-by: GitHub Copilot <copilot@github.com>
+Co-authored-by: Antigravity <antigravity@google.com>
 ```
 
 ---

@@ -251,4 +251,4 @@ class VllmCompressedTensorsConfig(CompressedTensorsConfig, VllmQuantConfig):
                 return None
 
             case _:
-                return VllmUnquantizedConfig.get_quant_method(self, layer, prefix)
+                return None

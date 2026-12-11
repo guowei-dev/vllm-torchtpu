@@ -15,10 +15,9 @@
 
 import copy
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
-from prometheus_client import Counter, Gauge, Histogram
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     KVConnectorPromMetrics,
@@ -291,7 +290,10 @@ class TpuKVConnectorPromMetrics(KVConnectorPromMetrics):
         )
         self.runner_device_elapsed = self._histogram_cls(
             name="vllm:tpu_runner_device_elapsed_seconds",
-            documentation="Host-observed time between TPU stage Event completions.",
+            documentation=(
+                "Approximate wall time between TPU stage Event completions, "
+                "observed by a background thread."
+            ),
             buckets=RUNNER_TIMING_BUCKETS_SECONDS,
             labelnames=runner_labels,
         )
@@ -418,7 +420,7 @@ class TpuKVConnectorPromMetrics(KVConnectorPromMetrics):
             ],
         ):
             for list_item in transfer_stats_data.get(list_item_key, []):
-                cast(Histogram, prom_obj[engine_idx]).observe(list_item)
+                prom_obj[engine_idx].observe(list_item)
 
         for counter_obj, counter_item_key in zip(
             [
@@ -427,7 +429,7 @@ class TpuKVConnectorPromMetrics(KVConnectorPromMetrics):
             ["num_failed_transfers"],
         ):
             for list_item in transfer_stats_data.get(counter_item_key, []):
-                cast(Counter, counter_obj[engine_idx]).inc(list_item)
+                counter_obj[engine_idx].inc(list_item)
 
         for gauge_obj, gauge_item_key in zip(
             [
@@ -440,7 +442,7 @@ class TpuKVConnectorPromMetrics(KVConnectorPromMetrics):
             ],
         ):
             for list_item in transfer_stats_data.get(gauge_item_key, []):
-                cast(Gauge, gauge_obj[engine_idx]).set(list_item)
+                gauge_obj[engine_idx].set(list_item)
 
         # Dynamic metric observations
         base_labels = (

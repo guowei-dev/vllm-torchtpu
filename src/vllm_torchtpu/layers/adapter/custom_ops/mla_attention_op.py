@@ -14,7 +14,7 @@
 """Out-of-tree (OOT) custom operator layers and wrappers for
 Multi-Head Latent Attention (MLA)."""
 
-from typing import Any, ClassVar, cast
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
@@ -59,7 +59,7 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
     pcp_streaming_jax_op,
 )
-from vllm_torchtpu.layers.adapter import pcp_kv_gather as kvg
+from vllm_torchtpu.kernels.mla.kv_cache_utils import OOB_PAGE, _row_positions
 from vllm_torchtpu.layers.adapter.attention import (
     TPU_STR_DTYPE_TO_TORCH_DTYPE,
     PallasMLAttentionBackendImpl,
@@ -68,11 +68,6 @@ from vllm_torchtpu.layers.adapter.attention import (
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.layers.adapter.quantization.configs import should_quantize_on_load
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
-from vllm_torchtpu.layers.core.dcp_indexer_cache import scatter_indexer_k_rows
-from vllm_torchtpu.layers.core.pcp_workspace import (
-    pcp_prefill_topk,
-    pcp_prefill_topk_partition_specs,
-)
 from vllm_torchtpu.layers.core.quantization import quantize_tensor
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
@@ -85,33 +80,6 @@ logger = init_logger(__name__)
 # traffic and not at all once any request in the batch is past `index_topk`
 # tokens.
 STREAMIDX_ENABLE_EARLY_EXIT = True
-# StreamIdx block sizes as (decode, prefill, MIXED), tuned by microbenchmark.
-STREAMIDX_KV_PAGES_PER_BLOCK = (2, 2, 2)
-STREAMIDX_QUERIES_PER_BLOCK = (1, 128, 128)
-# MIXED-pass KV pages per block for small buckets when only the bq knob is set.
-STREAMIDX_SMALL_BUCKET_DEFAULT_BKVP = 8
-
-
-def _streamidx_block_sizes(
-    num_tokens: int,
-    small_bucket_bq: int | None,
-    small_bucket_bkvp: int | None,
-    small_bucket_tokens: int,
-) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
-    """(num_kv_pages_per_block, num_queries_per_block) for a padded token bucket.
-
-    MIXED-pass query blocks hold one sequence each, so an MTP request
-    (q_len = gamma + 1) in a 128-row block scores ~124 padding rows. Buckets up
-    to `small_bucket_tokens` take the small-bucket sizes instead.
-    """
-    if small_bucket_bq is None or num_tokens > small_bucket_tokens:
-        return STREAMIDX_KV_PAGES_PER_BLOCK, STREAMIDX_QUERIES_PER_BLOCK
-    bkvp = small_bucket_bkvp or STREAMIDX_SMALL_BUCKET_DEFAULT_BKVP
-    return (
-        STREAMIDX_KV_PAGES_PER_BLOCK[:2] + (bkvp,),
-        STREAMIDX_QUERIES_PER_BLOCK[:2] + (small_bucket_bq,),
-    )
-
 
 _INDEXER_KV_CACHE_FALLBACK_LOGGED: set[tuple[str, str]] = set()
 _INDEXER_KV_CACHE_INFO_LOGGED: set[tuple[str, str, str, tuple[int, ...]]] = set()
@@ -357,16 +325,51 @@ def _cp_scatter_indexer_k(
                 interleave_size=interleave_size,
                 kv_layout=kv_layout,
             )
-        return scatter_indexer_k_rows(
-            cache_kv,
-            k_packed,
-            seq_lens,
-            page_indices,
-            cu_q_lens,
-            rank,
-            cp_size=cp_size,
-            interleave_size=interleave_size,
+
+        _, block_size_per_kv_packing, kv_packing, lkv_dim = cache_kv.shape
+        page_size = block_size_per_kv_packing * kv_packing
+        # The latent cache is guarded on its own page size in
+        # `update_sparse_mla_kv_cache_dcp`; this cache is a separate
+        # allocation, so it needs the check on its own number.
+        if page_size % interleave_size:
+            raise ValueError(
+                f"interleave_size={interleave_size} must divide the indexer "
+                f"K cache page_size={page_size}. Otherwise an interleave "
+                "chunk straddles a page boundary and the local index "
+                "`streamindex_topk_dcp` derives from a global position stops "
+                "agreeing with the (page, slot) written here."
+            )
+        k_packed = jnp.pad(k_packed, ((0, 0), (0, lkv_dim - k_packed.shape[-1])))
+
+        # Same notion of "where does this row belong" as the latent-cache
+        # writers, so the two cannot drift apart.
+        _, seq_id, pos, in_batch = _row_positions(
+            k_packed.shape[0], seq_lens, cu_q_lens
         )
+
+        virtual_page_size = jnp.int32(page_size * cp_size)
+        cycle = jnp.int32(cp_size * interleave_size)
+        interleave = jnp.int32(interleave_size)
+        offset = pos % virtual_page_size
+        owner = (offset % cycle) // interleave
+        slot = (offset // cycle) * interleave + (offset % interleave)
+
+        # Virtual ordinal -> physical block in this rank's own shard, exactly
+        # as `streamindex_topk_dcp` resolves it on the read side.
+        local_page_indices = jnp.mod(
+            page_indices, jnp.int32(cache_kv.shape[0])
+        ).reshape(seq_lens.shape[0], -1)
+        # A padded token's `pos` is meaningless and can run off the end of the
+        # page table; clip so the gather stays in bounds and let `valid` drop
+        # the row, the same way the sparse MLA writer does.
+        max_pages_per_seq = local_page_indices.shape[1]
+        virtual_page = jnp.clip(pos // virtual_page_size, 0, max_pages_per_seq - 1)
+
+        valid = jnp.logical_and(in_batch, owner == rank)
+        page = jnp.where(
+            valid, local_page_indices[seq_id, virtual_page], jnp.int32(OOB_PAGE)
+        )
+        return cache_kv.at[page, slot // kv_packing, slot % kv_packing].set(k_packed)
 
     replicated = jax.sharding.PartitionSpec()
     sharded = jax.sharding.PartitionSpec(axis_name)
@@ -387,10 +390,8 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         # cannot trace if the op is first built inside a compiled forward.
         self.topk_op = self._build_streamidx_op()
 
-        vllm_config = get_current_vllm_config_or_none()
-        parallel_config = getattr(vllm_config, "parallel_config", None)
-        max_model_len = getattr(
-            getattr(vllm_config, "model_config", None), "max_model_len", None
+        parallel_config = getattr(
+            get_current_vllm_config_or_none(), "parallel_config", None
         )
         pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
         pcp_size = pcp_size if isinstance(pcp_size, int) else 1
@@ -398,17 +399,17 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         dcp_size = dcp_size if isinstance(dcp_size, int) else 1
         self.topk_op_dcp = None
         self.dcp_size = dcp_size
-        self.pcp_kv_gather = envs.USE_TPU_PCP_MANAGER and dcp_size > 1
-        self.interleave_size = 1
         if dcp_size > 1:
+            if pcp_size > 1:
+                raise NotImplementedError(
+                    f"pcp_size={pcp_size} and dcp_size={dcp_size} are both >1; "
+                    "the sparse indexer shards its K cache by position on "
+                    "whichever axis it is given and has no layout for two at "
+                    "once."
+                )
             assert parallel_config is not None
-            self.interleave_size = parallel_config.cp_kv_cache_interleave_size
             self.topk_op_dcp = self._build_streamidx_dcp_op(
-                dcp_size, self.interleave_size
-            )
-        if self.pcp_kv_gather:
-            self.topk_op_pcp_prefill = self._build_pcp_prefill_topk_op(
-                dcp_size, pcp_size, self.interleave_size, max_model_len
+                dcp_size, parallel_config.cp_kv_cache_interleave_size
             )
 
     def _build_streamidx_op(self):
@@ -416,11 +417,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         # None means unchunked. The kernel falls back to a single unpipelined
         # pass when `max_num_tokens` is not a multiple of the chunk.
         chunk_tokens = envs.TPU_STREAMIDX_CHUNK_TOKENS
-        small_bucket = (
-            envs.TPU_STREAMIDX_SMALL_BUCKET_BQ,
-            envs.TPU_STREAMIDX_SMALL_BUCKET_BKVP,
-            envs.TPU_STREAMIDX_SMALL_BUCKET_TOKENS,
-        )
         kv_cache_mode = (
             envs.VLLM_TPU_INDEXER_KV_CACHE_MODE
             if envs.is_indexer_kv_cache_mode_explicit()
@@ -480,9 +476,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 )
 
             q = jax.lax.bitcast_convert_type(q_bytes, jnp.float8_e4m3fn)
-            kv_pages_per_block, queries_per_block = _streamidx_block_sizes(
-                q.shape[0], *small_bucket
-            )
             topk_indices = streamindex_topk(
                 q,
                 weights,
@@ -493,8 +486,10 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 distribution,
                 k=topk,
                 compression_ratio=1,
-                num_kv_pages_per_block=kv_pages_per_block,
-                num_queries_per_block=queries_per_block,
+                # The following parameters are tuned based on microbenchmark
+                # results.
+                num_kv_pages_per_block=(2, 2, 2),
+                num_queries_per_block=(1, 128, 128),
                 enable_early_exit=STREAMIDX_ENABLE_EARLY_EXIT,
                 kv_layout=kv_layout,
                 chunk_tokens=chunk_tokens,
@@ -534,11 +529,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         chunk_tokens = envs.TPU_STREAMIDX_CHUNK_TOKENS
         a2a_merge = envs.TPU_DCP_INDEXER_A2A_MERGE
         a2a_min_tokens = envs.TPU_DCP_INDEXER_A2A_MIN_TOKENS
-        small_bucket = (
-            envs.TPU_STREAMIDX_SMALL_BUCKET_BQ,
-            envs.TPU_STREAMIDX_SMALL_BUCKET_BKVP,
-            envs.TPU_STREAMIDX_SMALL_BUCKET_TOKENS,
-        )
         kv_cache_mode = (
             envs.VLLM_TPU_INDEXER_KV_CACHE_MODE
             if envs.is_indexer_kv_cache_mode_explicit()
@@ -575,9 +565,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             )
 
             q = jax.lax.bitcast_convert_type(q_bytes, jnp.float8_e4m3fn)
-            kv_pages_per_block, queries_per_block = _streamidx_block_sizes(
-                q.shape[0], *small_bucket
-            )
             local_topk = streamindex_topk_dcp(
                 q,
                 weights,
@@ -591,8 +578,8 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 compression_ratio=1,
                 dcp_size=dcp_size,
                 interleave_size=interleave_size,
-                num_kv_pages_per_block=kv_pages_per_block,
-                num_queries_per_block=queries_per_block,
+                num_kv_pages_per_block=(2, 2, 2),
+                num_queries_per_block=(1, 128, 128),
                 kv_layout=kv_layout,
                 chunk_tokens=chunk_tokens,
                 a2a_merge=_dcp_indexer_a2a_for_bucket(
@@ -642,7 +629,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             distribution,
             **kwargs,
         ):
-            # pyrefly: ignore[unsupported-delete]
             del (
                 weights,
                 k_packed,
@@ -665,144 +651,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             return local_topk
 
         return op
-
-    def _build_pcp_prefill_topk_op(
-        self,
-        dcp_size: int,
-        pcp_size: int,
-        interleave_size: int,
-        max_model_len: int | None = None,
-    ):
-        """Split-prefill top-k: write the split rows' K, gather the K
-        workspace, top-k the local queries over it (global positions).
-
-        Each segment's page table row spans at most `max_model_len` tokens of
-        the workspace, not all of it: the kernel's score buffer is
-        `[num_tokens, row width]`, so a full-workspace row costs
-        `num_tokens * workspace_tokens * 4` bytes of HBM."""
-        topk = self.topk_tokens
-        mesh = get_or_create_dcp_mesh(axis_name=DCP_AXIS_NAME)
-        in_specs, out_specs = pcp_prefill_topk_partition_specs()
-        chunk_tokens = envs.TPU_STREAMIDX_CHUNK_TOKENS
-
-        def _pcp_prefill_topk_jax(
-            cache_kv: jax.Array,
-            q_bytes: jax.Array,
-            weights: jax.Array,
-            k_packed: jax.Array,
-            restore_idx: jax.Array,
-            split_seq_lens: jax.Array,
-            split_page_indices: jax.Array,
-            split_cu_q_lens: jax.Array,
-            ws_req: jax.Array,
-            ws_vpage: jax.Array,
-            ws_page_offset: jax.Array,
-            seq_lens: jax.Array,
-            cu_q_lens: jax.Array,
-            distribution: jax.Array,
-            num_split_reqs: jax.Array,
-            ws_used_pages: jax.Array,
-        ) -> tuple[jax.Array, jax.Array]:
-            return pcp_prefill_topk(
-                cache_kv,
-                q_bytes,
-                weights,
-                k_packed,
-                restore_idx,
-                split_seq_lens,
-                split_page_indices,
-                split_cu_q_lens,
-                ws_req,
-                ws_vpage,
-                ws_page_offset,
-                seq_lens,
-                cu_q_lens,
-                distribution,
-                num_split_reqs,
-                ws_used_pages,
-                mesh=mesh,
-                topk=topk,
-                dcp_size=dcp_size,
-                pcp_size=pcp_size,
-                interleave_size=interleave_size,
-                num_queries_per_block=STREAMIDX_QUERIES_PER_BLOCK,
-                enable_early_exit=STREAMIDX_ENABLE_EARLY_EXIT,
-                max_model_len=max_model_len,
-                chunk_tokens=chunk_tokens,
-            )
-
-        op_name = f"pallas::pcp_prefill_topk_{self.k_cache.prefix.replace('.', '_')}"
-        jax_op = pcp_streaming_jax_op(
-            op_name,
-            _pcp_prefill_topk_jax,
-            donate_argnums=(0,),
-            mesh=mesh,
-            input_partition_specs=in_specs,
-            output_partition_specs=out_specs,
-        )
-
-        def _fake(cache_kv, q_bytes, *args, **kwargs):
-            del args, kwargs
-            return (
-                torch.empty_like(cache_kv),
-                q_bytes.new_empty((q_bytes.shape[0], topk), dtype=torch.int32),
-            )
-
-        jax_op.register_fake(_fake)
-
-        def op(*args):
-            new_cache, topk_indices = jax_op(*args)
-            args[0].copy_(new_cache)
-            return topk_indices
-
-        return op
-
-    def _forward_pcp_kv_gather(
-        self,
-        q_bytes: torch.Tensor,
-        weights: torch.Tensor,
-        kv_cache: torch.Tensor,
-        k_packed: torch.Tensor,
-        md: AttentionMetadata,
-    ) -> torch.Tensor:
-        """PCP manager top-k: rank-local DCP cache indices for the decode rows,
-        global positions for the split prefill rows."""
-        pcp = md.pcp_metadata
-        assert pcp is not None
-        assert self.topk_op_dcp is not None
-        # The runner uploads the PCP fields as torch tensors.
-        rep_rd = cast(torch.Tensor, pcp.rep_request_distribution)
-        decode_topk = self.topk_op_dcp(
-            kvg.take_decode_rows(q_bytes, md),
-            kvg.take_decode_rows(weights, md),
-            kv_cache,
-            kvg.take_decode_rows(k_packed, md),
-            pcp.rep_seq_lens,
-            pcp.rep_block_tables,
-            pcp.rep_query_start_loc,
-            torch.stack([rep_rd[0], rep_rd[0], rep_rd[2]]),
-        )
-
-        rd = cast(torch.Tensor, md.request_distribution)
-        prefill_topk = self.topk_op_pcp_prefill(
-            kv_cache,
-            q_bytes,
-            weights,
-            k_packed,
-            pcp.hidden_restore_idx,
-            pcp.split_seq_lens,
-            pcp.split_block_tables,
-            pcp.split_query_start_loc,
-            pcp.ws_req,
-            pcp.ws_vpage,
-            pcp.ws_page_offset,
-            md.seq_lens,
-            md.query_start_loc,
-            torch.stack([rd[0], rd[0], rd[2]]),
-            pcp.num_split_reqs,
-            pcp.ws_used_pages,
-        )
-        return kvg.merge_decode_rows(prefill_topk, decode_topk, md)
 
     def forward_oot(
         self,
@@ -845,15 +693,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         rd = metadata.request_distribution
         distribution = torch.stack([rd[0], rd[0], rd[2]])
 
-        if self.pcp_kv_gather and kvg.is_pcp_kv_gather_metadata(metadata):
-            topk_indices = self._forward_pcp_kv_gather(
-                q_values.view(torch.uint8),
-                weights,
-                kv_cache,
-                k_quant_packed,
-                metadata,
-            )
-        elif self.topk_op_dcp is not None:
+        if self.topk_op_dcp is not None:
             # DCP replicates the queries, so the token
             # inputs are already the whole batch in request-major order. What
             # comes back is not global positions but this rank's own local
@@ -903,8 +743,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
 
 class VllmTPUIndexerCache(DeepseekV32IndexerCache):
     """Indexer K cache retyped onto the TPU backend. See `VllmTPUIndexer`."""
-
-    supports_tpu_pcp_manager: ClassVar[bool] = True
 
     def get_attn_backend(self) -> type[DeepseekV32IndexerBackend]:
         return VllmTPUDeepseekV32IndexerBackend
@@ -1001,11 +839,6 @@ class TPUDummyMLAPrefillBackend:
 class VllmTPUMLAAttention(MLAAttention):
     """TPU-optimized out-of-tree wrapper for Multi-Head Latent Attention."""
 
-    # Read by vLLM's `MLAAttention.__init__`, which rejects PCP + DCP unless
-    # the subclass opts in; the PCP manager handles that combination.
-    supports_pcp_dcp: ClassVar[bool] = True
-    supports_tpu_pcp_manager: ClassVar[bool] = True
-
     def __init__(
         self,
         num_heads: int,
@@ -1069,7 +902,9 @@ class VllmTPUMLAAttention(MLAAttention):
             if original_selector_get_backend is not None:
                 selector.get_mla_prefill_backend = original_selector_get_backend
 
-        # process_weights_after_loading masks this around upstream's copy.
+        # Set after super(), not through it: upstream's
+        # process_weights_after_loading gathers W_UK_T on the flag too, and
+        # this class does that itself once the weight is on device.
         self.dcp_q_replicate = dcp_q_replicate
         # The shared top-k table. A layer that reuses an earlier layer's
         # indices has no indexer, so this is where its top-k width is stated.
@@ -1087,33 +922,6 @@ class VllmTPUMLAAttention(MLAAttention):
                 self.kv_cache_dtype.lower().strip()
             )
 
-    def _gather_dcp_qrep_weights(self) -> None:
-        """Query replication attends with the whole DCP group's heads, so the
-        absorbed W_UK_T has to span them too. Gathered once here rather than
-        gathering q every step -- that trade is the point of qrep."""
-        self.W_UK_T_dcp_qrep = None
-        self.W_UK_T_dcp_qrep_scale = None
-        if not self.dcp_q_replicate:
-            return
-        dcp_group = get_dcp_group()
-        if dcp_group is None or int(dcp_group.world_size) <= 1:
-            raise RuntimeError(
-                "dcp_q_replicate is set but no DCP group is initialized, "
-                "so W_UK_T cannot be gathered across the group."
-            )
-        # Upstream MLAAttention registers W_UK_T_dcp_qrep as a Parameter.
-        self.W_UK_T_dcp_qrep = Parameter(
-            fresh_buffer(dcp_group.all_gather(self.W_UK_T.contiguous(), dim=0)),
-            requires_grad=False,
-        )
-        if hasattr(self, "W_UK_T_scale"):
-            self.W_UK_T_dcp_qrep_scale = Parameter(
-                fresh_buffer(
-                    dcp_group.all_gather(self.W_UK_T_scale.contiguous(), dim=0)
-                ),
-                requires_grad=False,
-            )
-
     def process_weights_after_loading(self, act_dtype: torch.dtype):
         # Upstream `MLAAttention.process_weights_after_loading` reads this
         # weight raw -- `get_and_maybe_dequant_weights(kv_b_proj).T` -- and
@@ -1125,20 +933,16 @@ class VllmTPUMLAAttention(MLAAttention):
         flipped = getattr(self.kv_b_proj, WEIGHT_FLIPPED_ATTR, False)
         kv_b_weight = None
         if flipped:
-            kv_b_weight = cast(Parameter, self.kv_b_proj.weight)
+            kv_b_weight = cast(torch.Tensor, self.kv_b_proj.weight)
             self.kv_b_proj.weight = Parameter(
                 kv_b_weight.transpose(0, 1).contiguous(), requires_grad=False
             )
-        # Upstream would gather W_UK_T across DCP too; _gather_dcp_qrep_weights
-        # does it once, on device.
-        dcp_q_replicate, self.dcp_q_replicate = self.dcp_q_replicate, False
         try:
             super().process_weights_after_loading(act_dtype)
         finally:
-            self.dcp_q_replicate = dcp_q_replicate
             if flipped:
                 assert kv_b_weight is not None
-                self.kv_b_proj.weight = kv_b_weight
+                self.kv_b_proj.weight = Parameter(kv_b_weight, requires_grad=False)
 
         device = torch.device("tpu")
 
@@ -1170,7 +974,25 @@ class VllmTPUMLAAttention(MLAAttention):
         self.W_UK_T = Parameter(self.W_UK_T.to(device), requires_grad=False)
         self.W_UV = Parameter(self.W_UV.to(device), requires_grad=False)
 
-        self._gather_dcp_qrep_weights()
+        # Query replication attends with the whole DCP group's heads, so the
+        # absorbed W_UK_T has to span them too. Gathered once here rather than
+        # gathering q every step -- that trade is the point of qrep.
+        self.W_UK_T_dcp_qrep = None
+        self.W_UK_T_dcp_qrep_scale = None
+        if self.dcp_q_replicate:
+            dcp_group = get_dcp_group()
+            if dcp_group is None or int(dcp_group.world_size) <= 1:
+                raise RuntimeError(
+                    "dcp_q_replicate is set but no DCP group is initialized, "
+                    "so W_UK_T cannot be gathered across the group."
+                )
+            self.W_UK_T_dcp_qrep = fresh_buffer(
+                dcp_group.all_gather(self.W_UK_T.contiguous(), dim=0)
+            )
+            if hasattr(self, "W_UK_T_scale"):
+                self.W_UK_T_dcp_qrep_scale = fresh_buffer(
+                    dcp_group.all_gather(self.W_UK_T_scale.contiguous(), dim=0)
+                )
 
         # Safely detach and clear kv_b_proj parameter buffers without breaking
         # PyTorch attribute integrity
@@ -1182,7 +1004,7 @@ class VllmTPUMLAAttention(MLAAttention):
                 delattr(self.kv_b_proj, key)
 
         if self.W_UK_T.device.type == "tpu":
-            tensors: list[torch.Tensor] = [self.W_UK_T, self.W_UV]
+            tensors = [self.W_UK_T, self.W_UV]
             if hasattr(self, "W_UK_T_scale"):
                 tensors.extend([self.W_UK_T_scale, self.W_UV_scale])
             tensors.extend(
@@ -1205,11 +1027,6 @@ class VllmTPUMLAAttention(MLAAttention):
             self.sparse_mla_dcp_op = impl._build_sparse_mla_dcp_op(
                 self, dcp_size, impl.dcp_interleave_size
             )
-        self.pcp_write_split_op = None
-        self.pcp_prefill_op = None
-        if getattr(impl, "pcp_kv_gather", False):
-            self.pcp_write_split_op = impl._build_pcp_write_split_op(self)
-            self.pcp_prefill_op = impl._build_pcp_prefill_op(self)
 
     def forward(
         self,
@@ -1458,17 +1275,10 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         if self.dcp_q_replicate:
             if self.is_sparse:
                 q_dcp_replicated = (q_nope, q_pe)
-            q_proj_layer = cast(DCPGroupColumnParallelLinear, self._q_proj_layer())
-            if q_dcp_replicated is not None and topk_indices is not None:
-                # The sparse DCP path reads only q_dcp_replicated, so this
-                # rank's shard is dead. Slice the same heads on every rank: a
-                # rank-dependent slice makes every rank trace a different graph,
-                # and precompile peer replay then refuses every peer artifact.
-                n = q_nope.shape[-2] // q_proj_layer.group_size
-                q_nope, q_pe = q_nope[..., :n, :], q_pe[..., :n, :]
-            else:
-                local_view = q_proj_layer._local_view
-                q_nope, q_pe = local_view(q_nope), local_view(q_pe)
+            local_view = cast(
+                DCPGroupColumnParallelLinear, self._q_proj_layer()
+            )._local_view
+            q_nope, q_pe = local_view(q_nope), local_view(q_pe)
 
         attn_out = self.mla_attn(
             (q_nope, q_pe),

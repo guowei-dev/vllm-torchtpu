@@ -556,7 +556,7 @@ def test_native_placements_preserve_pool_budget_and_aliases(hybrid):
     from types import SimpleNamespace
 
     from vllm.config import CacheConfig
-    from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+    from vllm.v1.core.kv_cache_utils import get_kv_cache_config_from_groups
 
     seed = make_hybrid_config() if hybrid else make_attention_only_config()
     attention = seed.kv_cache_groups[0].kv_cache_spec
@@ -569,27 +569,8 @@ def test_native_placements_preserve_pool_budget_and_aliases(hybrid):
     cache_config.kv_cache_layout = "LBNHC"
     num_blocks = 4
     budget = 2 * num_blocks * attention.page_size_bytes
-
-    class _StubVllmConfig:
-        def __init__(self, cache_config):
-            self.cache_config = cache_config
-            self.parallel_config = SimpleNamespace(
-                tensor_parallel_size=1,
-                data_parallel_size=1,
-                pipeline_parallel_size=1,
-                prefill_context_parallel_size=1,
-                decode_context_parallel_size=1,
-            )
-            self.attention_config = SimpleNamespace(hisparse_config=None)
-            self.model_config = None
-
-        def __getattr__(self, name):
-            if name.startswith("__") and name.endswith("__"):
-                raise AttributeError(name)
-            return None
-
     config = get_kv_cache_config_from_groups(
-        _StubVllmConfig(cache_config), groups, budget
+        SimpleNamespace(cache_config=cache_config), groups, budget
     )
     assert config.num_blocks == num_blocks
     assert all(tensor.size == budget for tensor in config.kv_cache_tensors)

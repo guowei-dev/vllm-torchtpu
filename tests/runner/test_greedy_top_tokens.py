@@ -1,16 +1,4 @@
-# Copyright 2026 Google LLC
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-License-Identifier: Apache-2.0
 """TPU_GREEDY_TOP_TOKENS: the vocabulary-parallel argmax against the
 full-logits argmax, and when a step may take it."""
 
@@ -23,20 +11,12 @@ import pytest
 import torch
 from vllm import SamplingParams
 from vllm import logger as vllm_logger
-from vllm.config import LoRAConfig
-from vllm.lora.layers import (
-    BaseLayerWithLoRA,
-    LogitsProcessorWithLoRA,
-    LoRAMapping,
-)
-from vllm.lora.layers import logits_processor as lora_lp_module
 from vllm.model_executor.layers import logits_processor as lp_module
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.sampling_params import StructuredOutputsParams
 
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
-from vllm_torchtpu.lora.torch_punica_tpu import PunicaWrapperTPU
-from vllm_torchtpu.runner import greedy_top_tokens, min_tokens
+from vllm_torchtpu.runner import greedy_top_tokens
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 
@@ -137,73 +117,6 @@ def test_ties_resolve_to_the_lowest_token_id(monkeypatch, tp_size):
     assert torch.equal(got, _full_logits_tokens(weight, hidden_states))
 
 
-def _lora_owner(monkeypatch):
-    """A 64-token head whose logits processor is vLLM's LoRA wrapper, fed by
-    PunicaWrapperTPU. Request 0 uses adapter 3, whose delta lifts token 7
-    from 9.5 to 10.5, past token 42 at 10.0; request 1 uses no adapter."""
-    vocab, hidden = 64, 4
-    weight = torch.zeros(vocab, hidden)
-    weight[42, 0], weight[7, 0] = 10.0, 9.5
-    owner = _Owner(_HeadShard(weight, 0, 1, 0))
-
-    # A single rank, with no process group to gather over.
-    monkeypatch.setattr(
-        lora_lp_module, "get_tensor_model_parallel_world_size", lambda: 1
-    )
-    monkeypatch.setattr(lora_lp_module, "get_tensor_model_parallel_rank", lambda: 0)
-    monkeypatch.setattr(lp_module, "tensor_model_parallel_all_gather", lambda t: t)
-    monkeypatch.setattr(lp_module, "tensor_model_parallel_gather", lambda t: t)
-    processor = LogitsProcessorWithLoRA(
-        owner.logits_processor, hidden, torch.float32, torch.device("cpu"), None
-    )
-    processor.create_lora_weights(
-        2, LoRAConfig(max_lora_rank=8, max_loras=2, lora_dtype=torch.float32)
-    )
-    # Slot 1: rank 0 reads hidden dim 0 and adds it to token 7.
-    processor.lora_a_stacked[1, 0, 0, 0] = 1.0
-    processor.lora_b_stacked[1, 0, 7, 0] = 1.0
-    punica = PunicaWrapperTPU(8, 2, "cpu")
-    punica.update_metadata(LoRAMapping((3, 0), (3, 0)), [None, 3], 3, vocab)
-    processor.set_mapping(punica)
-    owner.logits_processor = processor
-    return owner
-
-
-def test_top_tokens_include_the_lm_head_lora_delta(monkeypatch):
-    """The LoRA wrapper forwards get_top_tokens to the base layer, which would
-    drop the delta and pick token 42 for both rows."""
-    owner = _lora_owner(monkeypatch)
-    hidden_states = torch.tensor([[1.0, 0, 0, 0]] * 2)
-
-    tokens = greedy_top_tokens.top_tokens(owner, hidden_states)
-
-    assert tokens.dtype == torch.int64
-    assert tokens.tolist() == [[7], [42]]
-
-
-def test_head_owner_resolves_through_the_lora_wrapper(monkeypatch):
-    owner = _lora_owner(monkeypatch)
-
-    assert greedy_top_tokens.resolve_head_owner(owner, dp_lockstep=False) is owner
-
-
-def test_resolve_head_owner_refuses_other_logits_processor_wrappers():
-    """Such a wrapper forwards get_top_tokens to the processor it wraps, so
-    the vocabulary-parallel argmax would skip the wrapper's own logits."""
-
-    class Wrapper(BaseLayerWithLoRA):
-        def __init__(self, base_layer):
-            super().__init__()
-            self.base_layer = base_layer
-
-    owner = _Owner(_shards(torch.zeros(8, 2), 1)[0])
-    owner.logits_processor = Wrapper(owner.logits_processor)
-    assert hasattr(owner.logits_processor, "get_top_tokens")
-
-    with pytest.raises(NotImplementedError, match="no module with an lm_head"):
-        greedy_top_tokens.resolve_head_owner(owner, dp_lockstep=False)
-
-
 def _batch(*params, max_num_logprobs=None):
     requests = {
         f"r{i}": SimpleNamespace(sampling_params=p) for i, p in enumerate(params)
@@ -212,7 +125,6 @@ def _batch(*params, max_num_logprobs=None):
         all_greedy=all(p.temperature == 0 for p in params),
         max_num_logprobs=max_num_logprobs,
         req_ids=[*requests, None],
-        req_id_to_index={r: i for i, r in enumerate(requests)},
     )
     return input_batch, requests
 
@@ -269,7 +181,6 @@ def _runner(weight, speculative_config=None):
     runner.model = SimpleNamespace(compute_logits=lambda h: h @ weight.T)
     runner._greedy_head_owner = owner
     runner.speculative_config = speculative_config
-    runner._min_tokens = min_tokens.MinTokensTracker()
     return runner
 
 
@@ -419,19 +330,12 @@ def test_rejection_sampler_refuses_argmax_for_sampling():
 def test_log_step_path_logs_each_path_once():
     # Captured on the "vllm" logger at its configured level: a record that
     # does not reach it never reaches the server log either.
-    if hasattr(vllm_logger, "_print_info_once"):
-        vllm_logger._print_info_once.cache_clear()
+    vllm_logger._print_info_once.cache_clear()
     records = []
     handler = logging.Handler()
     handler.emit = records.append
     logger = logging.getLogger("vllm")
-    # Another test may have raised the level or called logging.disable();
-    # either drops the record before any handler runs.
-    old_level = logger.level
-    old_disable = logging.root.manager.disable
     logger.addHandler(handler)
-    logger.setLevel(logging.INFO)
-    logging.disable(logging.NOTSET)
     try:
         # The runner's warmup steps hold only synthetic "__..__" requests.
         greedy_top_tokens.log_step_path(True, ["__spec_warmup_0__", None])
@@ -441,8 +345,6 @@ def test_log_step_path_logs_each_path_once():
             greedy_top_tokens.log_step_path(is_spec_step, ["__spec_warmup_1__", "r0"])
     finally:
         logger.removeHandler(handler)
-        logger.setLevel(old_level)
-        logging.disable(old_disable)
     assert [r.getMessage() for r in records] == [
         "TPU_GREEDY_TOP_TOKENS: a speculative verify step took the top tokens",
         "TPU_GREEDY_TOP_TOKENS: a non-speculative step took the top tokens",

@@ -1,17 +1,4 @@
 #!/bin/bash
-# Copyright 2026 Google LLC
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
 set -e
 
 usage() {
@@ -24,7 +11,6 @@ Options:
   -t, --image-tag TAG      Tag for the built image (default: vllm-torchtpu-local)
   -s, --vllm-source DIR    Local vLLM source tree to install in editable mode
       --target TARGET      Dockerfile stage to build: prod, dev, ci, or omni (default: prod)
-      --vllm-rs            Compile vLLM's Rust frontend (vllm-rs) into the image; takes minutes
   -h, --help               Show this help and exit
 
 Examples:
@@ -44,7 +30,6 @@ IMAGE_TAG="vllm-torchtpu-local"
 VLLM_SOURCE=""
 VLLM_COMMIT_HASH=""
 TARGET="prod"
-BUILD_VLLM_RS="false"
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
@@ -64,10 +49,6 @@ while [[ $# -gt 0 ]]; do
     --target)
       TARGET="$2"
       shift 2
-      ;;
-    --vllm-rs)
-      BUILD_VLLM_RS="true"
-      shift
       ;;
     -h|--help)
       usage
@@ -150,7 +131,6 @@ else
 fi
 
 echo "Build Target: $TARGET"
-echo "Compile vllm-rs: $BUILD_VLLM_RS"
 DOCKER_ARGS=(
   --progress=plain \
   -f "${SCRIPT_DIR}/Dockerfile" \
@@ -158,7 +138,6 @@ DOCKER_ARGS=(
   --target "${TARGET}" \
   --build-arg VLLM_SOURCE="${VLLM_SOURCE}" \
   --build-arg VLLM_COMMIT_HASH="${VLLM_COMMIT_HASH}" \
-  --build-arg BUILD_VLLM_RS="${BUILD_VLLM_RS}" \
 )
 
 # Run docker build

@@ -1,68 +1,13 @@
-# Copyright 2026 Google LLC
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-License-Identifier: Apache-2.0
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, call
+from unittest.mock import Mock, call
 
 import pytest
 import torch
-from torch._dynamo.testing import CompileCounter
 from vllm.distributed import parallel_state
-from vllm.v1.worker import encoder_cudagraph
 from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
 
 from vllm_torchtpu.runner import mm_encoder_manager as mm
-
-
-def _make_manager(
-    capture_values,
-    *,
-    paths=None,
-    budgets=(8, 4),
-    forward=None,
-):
-    model = Mock()
-    model.use_data_parallel = False
-    if forward is not None:
-        model.encoder_cudagraph_forward = forward
-    model.get_encoder_cudagraph_config.return_value = SimpleNamespace(
-        capture_axes=(),
-        padding_logics={},
-        paths=paths
-        or {"default": SimpleNamespace(min_token_budget=None, allow_zero_tokens=False)},
-    )
-    model.prepare_encoder_cudagraph_capture_inputs.side_effect = (
-        lambda budget, *args, path: SimpleNamespace(values=capture_values(budget))
-    )
-    model.get_encoder_cudagraph_item_specs.return_value = [Mock(), Mock()]
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(
-            dtype=torch.float32,
-            multimodal_config=SimpleNamespace(
-                get_limit_per_prompt=lambda _: 0,
-                mm_encoder_tp_mode="weights",
-                video_pruning_rate=None,
-            ),
-        ),
-        compilation_config=SimpleNamespace(
-            cudagraph_mm_encoder=True,
-            encoder_cudagraph_token_budgets=list(budgets),
-            encoder_cudagraph_max_vision_items_per_batch=2,
-            encoder_cudagraph_max_frames_per_batch=0,
-        ),
-        parallel_config=SimpleNamespace(tensor_parallel_size=1),
-    )
-    return mm.MMEncoderManager(config, torch.device("cpu"), model)
 
 
 @pytest.fixture
@@ -74,18 +19,39 @@ def compile_mock(monkeypatch):
 
 @pytest.fixture
 def manager(compile_mock):
-    return _make_manager(
-        lambda budget: {
-            "pixels": torch.zeros(budget, 2),
-            "scalar": torch.tensor(0),
-            "positions": torch.arange(budget),
-        },
+    model = Mock()
+    model.get_encoder_cudagraph_config.return_value = SimpleNamespace(
+        padding_logics={},
         paths={
             "global": SimpleNamespace(min_token_budget=None, allow_zero_tokens=False),
             "local": SimpleNamespace(min_token_budget=8, allow_zero_tokens=True),
         },
-        budgets=(8, 4),
     )
+    model.prepare_encoder_cudagraph_capture_inputs.side_effect = (
+        lambda budget, *args, path: SimpleNamespace(
+            values={
+                "pixels": torch.zeros(budget, 2),
+                "scalar": torch.tensor(0),
+                "positions": torch.arange(budget),
+            }
+        )
+    )
+    model.get_encoder_cudagraph_item_specs.return_value = [Mock(), Mock()]
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            dtype=torch.float32,
+            multimodal_config=SimpleNamespace(
+                get_limit_per_prompt=lambda _: 0, mm_encoder_tp_mode="weights"
+            ),
+        ),
+        compilation_config=SimpleNamespace(
+            cudagraph_mm_encoder=True,
+            encoder_cudagraph_token_budgets=[8, 4],
+            encoder_cudagraph_max_vision_items_per_batch=2,
+            encoder_cudagraph_max_frames_per_batch=0,
+        ),
+    )
+    return mm.MMEncoderManager(config, torch.device("cpu"), model)
 
 
 def test_initialization_compiles_encoder_forward(manager, compile_mock):
@@ -140,87 +106,6 @@ def test_exact_shape_uses_input_without_overwriting_template(manager):
     )
 
 
-def test_exact_shape_input_is_detached_to_match_template_guards(manager):
-    source = torch.ones(4, 2, requires_grad=True)
-    result = manager._pad_to_template({"pixels": source}, 4, "global")
-    assert not result["pixels"].requires_grad
-    assert result["pixels"].data_ptr() == source.data_ptr()
-
-
-def test_templates_are_built_without_autograd(compile_mock):
-    # Both parameter-derived tensors and pre-existing parameters / no-op .to()
-    # tensors must be detached so replays built under no_grad match template
-    # Dynamo guards; optional None metadata entries (e.g. Qwen2.5-VL
-    # sequence_lengths_*) must pass through untouched.
-    weight = torch.nn.Parameter(torch.ones(4, 2))
-    mgr = _make_manager(
-        lambda budget: {
-            "pos_embeds": weight[:1].repeat(budget, 1),
-            "raw_param": weight.to(torch.float32),
-            "optional_meta": None,
-        },
-        budgets=(4,),
-    )
-    assert torch.is_grad_enabled()
-    template = mgr.budget_templates["default"][4]
-    assert not template["pos_embeds"].requires_grad
-    assert not template["raw_param"].requires_grad
-    assert template["optional_meta"] is None
-    padded = mgr._pad_to_template({"optional_meta": None}, 4)
-    assert padded["optional_meta"] is None
-
-
-def test_exact_shape_replay_reuses_precompiled_dynamo_graph(monkeypatch):
-    torch._dynamo.reset()
-    counter = CompileCounter()
-    real_compile = torch.compile
-    monkeypatch.setattr(
-        mm.torch,
-        "compile",
-        lambda fn, **kwargs: real_compile(fn, **{**kwargs, "backend": counter}),
-    )
-    monkeypatch.setattr(mm, "synchronize_tensors", lambda *args, **kwargs: None)
-    weight = torch.nn.Parameter(torch.ones(4, 2))
-
-    def forward(values, *, path):
-        return values["pixels"] + values["pos_embeds"] + values["raw_param"]
-
-    mgr = _make_manager(
-        lambda budget: {
-            "pixels": torch.zeros(budget, 2),
-            "pos_embeds": weight[:1].repeat(budget, 1),
-            "raw_param": weight.to(torch.float32),
-        },
-        budgets=(4,),
-        forward=forward,
-    )
-    mgr.precompile_vision_encoder()
-    assert counter.frame_count == 1
-
-    mgr.model.prepare_encoder_cudagraph_replay_buffers.side_effect = (
-        lambda *args, **kwargs: SimpleNamespace(
-            values={
-                "pixels": torch.ones(4, 2),
-                "pos_embeds": weight[:1].repeat(4, 1),
-                "raw_param": weight.to(torch.float32),
-            }
-        )
-    )
-    out = mgr._run_budget_graph({}, 4, allow_eager_fallback=False)
-    assert out is not None
-    assert counter.frame_count == 1
-    torch._dynamo.reset()
-
-
-@pytest.mark.parametrize(
-    ("tokens", "slot"),
-    [(0, 4), (1, 4), (4, 4), (5, 8), (8, 8), (9, 16), (16, 16), (17, 24)],
-)
-def test_gather_slot_is_padded_to_a_token_budget(manager, tokens, slot):
-    # budgets are [4, 8]; beyond the largest, the next multiple of it.
-    assert manager._gather_slot_tokens(tokens) == slot
-
-
 def test_custom_padding_is_selected_per_key_and_path(manager):
     def pad(dst, src):
         dst.fill_(-1)
@@ -251,12 +136,12 @@ def test_capture_preserves_template_mapping_and_registers_after_sync(
     def synchronize(values, *, wait):
         assert values is output
         assert wait
-        assert 4 not in manager.compiled_budgets["global"]
+        assert 4 not in manager._get_graph_set("global")
 
     manager._compiled_budget_forward.side_effect = forward
     monkeypatch.setattr(mm, "synchronize_tensors", synchronize)
     manager._capture_budget_graph(4, "global")
-    assert 4 in manager.compiled_budgets["global"]
+    assert manager._get_graph_set("global")[4] is template
     assert "pixels" in template
 
 
@@ -267,7 +152,7 @@ def test_capture_failure_leaves_budget_unregistered(manager, monkeypatch, failur
     target.side_effect = RuntimeError("capture failed")
     monkeypatch.setattr(mm, "synchronize_tensors", synchronize)
     manager._capture_budget_graph(4, "global")
-    assert 4 not in manager.compiled_budgets["global"]
+    assert 4 not in manager._get_graph_set("global")
     assert manager.graph_hits == manager.graph_misses == 0
 
 
@@ -282,8 +167,8 @@ def test_precompile_continues_after_one_budget_fails(manager, monkeypatch):
     manager.precompile_vision_encoder()
     assert manager._compiled_budget_forward.call_count == 3
     assert synchronize.call_count == 2
-    assert manager.compiled_budgets["global"] == {8}
-    assert manager.compiled_budgets["local"] == {8}
+    assert set(manager._get_graph_set("global")) == {8}
+    assert set(manager._get_graph_set("local")) == {8}
 
 
 @pytest.mark.parametrize("path, budget", [("missing", 4), ("global", 16), ("local", 0)])
@@ -312,7 +197,7 @@ def test_replay_counts_items_and_passes_padded_values(manager):
 
     manager._compiled_budget_forward.side_effect = forward
     for _ in range(2):
-        assert manager._run_budget_graph(mm_kwargs, 4, "global", axis_keys=()) is output
+        assert manager._run_budget_graph(mm_kwargs, 4, "global") is output
     assert manager.graph_hits == 4
     assert manager.graph_misses == 0
     assert "pixels" in manager.budget_templates["global"][4]
@@ -399,8 +284,8 @@ def test_coordinated_encoder_matches_peer_buckets_and_restores_item_order(
         assert (output == count).all()
     assert manager._run_budget_graph.call_args_list == (
         [
-            call({"tokens": [1, 3]}, 8, axis_keys=(), allow_eager_fallback=False),
-            call({"tokens": [4]}, 8, axis_keys=(), allow_eager_fallback=False),
+            call({"tokens": [1, 3]}, 8, allow_eager_fallback=False),
+            call({"tokens": [4]}, 8, allow_eager_fallback=False),
         ]
         if active
         else []
@@ -449,20 +334,16 @@ def test_coordinated_encoder_dp_shards_and_gathers_empty_and_uneven_ranks(
         plans[:] = [local, (None, [8, 8], 12), (None, [], 0), (None, [], 0)]
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", plans_gather)
-    # The largest peer share (12 tokens) is past the largest budget (8), so
-    # each rank's slot is padded to the next multiple of it.
-    slot = manager._gather_slot_tokens(12)
-    assert slot == 16
-    gathered = torch.zeros(2 * slot, 2)
+    gathered = torch.zeros(24, 2)
     for peer, assigned in enumerate(assignments):
-        offset = peer * slot
+        offset = peer * 12
         for index in assigned:
             gathered[offset : offset + counts[index]] = counts[index]
             offset += counts[index]
 
     def tensors_gather(padded, *, dim):
         assert dim == 0
-        torch.testing.assert_close(padded, gathered[rank * slot : (rank + 1) * slot])
+        torch.testing.assert_close(padded, gathered[rank * 12 : (rank + 1) * 12])
         assert mm.synchronize_tensors.call_args == call(padded, wait=True)
         return gathered
 
@@ -479,120 +360,20 @@ def test_coordinated_encoder_dp_shards_and_gathers_empty_and_uneven_ranks(
 
 
 @pytest.mark.parametrize(
-    "counts, assignments", [([3, 1, 4], [[2], [0, 1]]), ([3], [[0], []])]
-)
-@pytest.mark.parametrize("rank", [0, 1])
-def test_data_parallel_execute_gathers_between_synchronizations(
-    coordinated_manager, monkeypatch, counts, assignments, rank
-):
-    """Ranks encode different image shares, so the all-gather runs on its own."""
-    manager = coordinated_manager
-    manager.use_dp = True
-    largest = max(sum(counts[i] for i in assigned) for assigned in assignments)
-    max_tokens = next(b for b in manager.token_budgets if b >= largest)
-    tp = SimpleNamespace(world_size=2, rank_in_group=rank, all_gather=Mock())
-    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp)
-    monkeypatch.setattr(
-        encoder_cudagraph, "get_tensor_model_parallel_world_size", lambda: 2
-    )
-    monkeypatch.setattr(
-        encoder_cudagraph, "get_tensor_model_parallel_rank", lambda: rank
-    )
-    monkeypatch.setattr(
-        encoder_cudagraph,
-        "tensor_model_parallel_all_gather",
-        lambda tensor, dim: tp.all_gather(tensor, dim=dim),
-    )
-    gathered = torch.zeros(2 * max_tokens, 2)
-    for peer, assigned in enumerate(assignments):
-        offset = peer * max_tokens
-        for index in assigned:
-            gathered[offset : offset + counts[index]] = counts[index]
-            offset += counts[index]
-
-    def tensors_gather(padded, *, dim):
-        assert dim == 0
-        torch.testing.assert_close(
-            padded, gathered[rank * max_tokens : (rank + 1) * max_tokens]
-        )
-        assert mm.synchronize_tensors.call_args == call(padded, wait=True)
-        return gathered
-
-    tp.all_gather.side_effect = tensors_gather
-    outputs = manager.execute({"tokens": counts})
-    assert [o.shape[0] for o in outputs] == counts
-    for count, output in zip(counts, outputs, strict=True):
-        assert (output == count).all()
-    assert mm.synchronize_tensors.call_args == call(gathered, wait=True)
-    tp.all_gather.assert_called_once()
-
-
-@pytest.mark.parametrize(
-    ("max_step_tokens", "expected"),
-    [(0, [4, 8]), (8, [4, 8]), (9, [4, 8, 16]), (20, [4, 8, 16, 24])],
-)
-@pytest.mark.parametrize("use_dp", [True, False])
-def test_precompile_gathers_every_budget_under_data_parallelism(
-    coordinated_manager, monkeypatch, use_dp, max_step_tokens, expected
-):
-    """A new all-gather size compiles on first use, so startup warms reachable slots."""
-    manager = coordinated_manager
-    manager.use_dp = use_dp
-    tp = SimpleNamespace(all_gather=Mock(side_effect=lambda t, *, dim: t.repeat(2, 1)))
-    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp)
-    manager.precompile_vision_encoder(max_step_tokens=max_step_tokens)
-    sizes = [c.args[0].shape[0] for c in tp.all_gather.call_args_list]
-    assert sizes == (expected if use_dp else [])
-
-
-@pytest.mark.parametrize(("mm_budget_tokens", "expected"), [(24, 24), (None, 16)])
-def test_capture_model_passes_encoder_step_budget_to_precompile(
-    monkeypatch, mm_budget_tokens, expected
-):
-    from vllm_torchtpu.runner import tpu_runner
-
-    encoder_mgr = Mock()
-    monkeypatch.setattr(
-        tpu_runner, "maybe_create_mm_encoder_manager", lambda *_args: encoder_mgr
-    )
-    runner = MagicMock(spec=tpu_runner.TPUModelRunner)
-    runner.parallel_config = SimpleNamespace(pipeline_parallel_size=1)
-    runner.enforce_eager = False
-    runner.lora_config = None
-    runner.vllm_config = runner.device = runner.model = None
-    runner.mm_budget = (
-        SimpleNamespace(get_encoder_budget=lambda: mm_budget_tokens)
-        if mm_budget_tokens is not None
-        else None
-    )
-    runner.scheduler_config = SimpleNamespace(max_num_encoder_input_tokens=16)
-    runner._mtp_prefill_only = False
-    runner._is_async_drafter = False
-    tpu_runner.TPUModelRunner.capture_model(runner)
-    encoder_mgr.precompile_vision_encoder.assert_called_once_with(
-        max_step_tokens=expected
-    )
-
-
-@pytest.mark.parametrize("capture_axes", [(), ((1, 2),)])
-@pytest.mark.parametrize(
     "enabled, supported", [(False, True), (True, False), (True, True)]
 )
-def test_factory_requires_enabled_and_supported(
-    monkeypatch, enabled, supported, capture_axes
-):
+def test_factory_requires_enabled_and_supported(monkeypatch, enabled, supported):
     config = SimpleNamespace(
         compilation_config=SimpleNamespace(cudagraph_mm_encoder=enabled)
     )
     model = Mock()
-    model.get_encoder_cudagraph_config.return_value.capture_axes = capture_axes
     device = torch.device("cpu")
     supports = Mock(return_value=supported)
     constructor = Mock()
     monkeypatch.setattr(mm, "supports_encoder_cudagraph", supports)
     monkeypatch.setattr(mm, "MMEncoderManager", constructor)
     result = mm.maybe_create_mm_encoder_manager(config, device, model)
-    if enabled and supported and not capture_axes:
+    if enabled and supported:
         assert result is constructor.return_value
         constructor.assert_called_once_with(config, device, model)
     else:
@@ -604,12 +385,19 @@ def test_factory_requires_enabled_and_supported(
 
 def test_execute_local_chunks_oversized_video_into_compiled_budgets(compile_mock):
     """Chunk an oversized video so each chunk hits a compiled budget graph."""
-    # 4 patches per output token (e.g. spatial_merge_size = 2)
-    mgr = _make_manager(
-        lambda budget: {"pixel_values": torch.zeros(budget * 4, 2)},
-        budgets=(4, 8),
+    model = Mock()
+    model.get_encoder_cudagraph_config.return_value = SimpleNamespace(
+        padding_logics={},
+        paths={
+            "default": SimpleNamespace(min_token_budget=None, allow_zero_tokens=False),
+        },
     )
-    model = mgr.model
+    # 4 patches per output token (e.g. spatial_merge_size = 2)
+    model.prepare_encoder_cudagraph_capture_inputs.side_effect = (
+        lambda budget, *args, path: SimpleNamespace(
+            values={"pixel_values": torch.zeros(budget * 4, 2)}
+        )
+    )
 
     def get_item_specs(mm_kwargs):
         grid = mm_kwargs["video_grid_thw"]
@@ -654,6 +442,24 @@ def test_execute_local_chunks_oversized_video_into_compiled_budgets(compile_mock
     model.select_encoder_cudagraph_items.side_effect = select_items
     model.prepare_encoder_cudagraph_replay_buffers.side_effect = prepare_replay
     model.postprocess_encoder_output.side_effect = postprocess
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            dtype=torch.float32,
+            multimodal_config=SimpleNamespace(
+                get_limit_per_prompt=lambda _: 0,
+                mm_encoder_tp_mode="weights",
+                video_pruning_rate=None,
+            ),
+        ),
+        compilation_config=SimpleNamespace(
+            cudagraph_mm_encoder=True,
+            encoder_cudagraph_token_budgets=[4, 8],
+            encoder_cudagraph_max_vision_items_per_batch=2,
+            encoder_cudagraph_max_frames_per_batch=0,
+        ),
+    )
+    mgr = mm.MMEncoderManager(config, torch.device("cpu"), model)
 
     # Forward projects every group of 4 patch rows to 1 output token by summing
     def compiled_forward(values, *, path):

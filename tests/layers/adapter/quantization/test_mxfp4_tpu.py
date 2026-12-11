@@ -64,38 +64,19 @@ def _build_layer_and_method(device):
         has_bias=True,
     )
 
-    class _OpenNamespace(SimpleNamespace):
-        def __getattr__(self, name):
-            if name.startswith("__") and name.endswith("__"):
-                raise AttributeError(name)
-            return None
-
-    dummy_parallel_config = _OpenNamespace(
-        tp_size=1,
-        dp_size=1,
-        ep_size=1,
-        sp_size=1,
-        pcp_size=1,
-        tensor_parallel_size=1,
-        data_parallel_size=1,
-        pipeline_parallel_size=1,
-        prefill_context_parallel_size=1,
-        decode_context_parallel_size=1,
-        cp_kv_cache_interleave_size=1,
-        enable_dbo=False,
-        enable_expert_parallel=False,
-        all2all_backend="allgather_reducescatter",
-        enable_eplb=False,
-        expert_placement_strategy="linear",
-        use_ubatching=False,
-    )
-    dummy_vllm_config = _OpenNamespace(
+    dummy_vllm_config = SimpleNamespace(
         model_config=None,
-        kernel_config=_OpenNamespace(moe_backend="auto"),
+        kernel_config=SimpleNamespace(moe_backend="auto"),
         lora_config=None,
-        device_config=_OpenNamespace(device=device),
-        parallel_config=dummy_parallel_config,
-        compilation_config=_OpenNamespace(
+        device_config=SimpleNamespace(device=device),
+        parallel_config=SimpleNamespace(
+            enable_dbo=False,
+            enable_expert_parallel=False,
+            all2all_backend="allgather_reducescatter",
+            enable_eplb=False,
+            expert_placement_strategy="linear",
+        ),
+        compilation_config=SimpleNamespace(
             static_forward_context={},
             static_all_moe_layers=[],
             custom_ops=["all"],
@@ -103,12 +84,9 @@ def _build_layer_and_method(device):
             disabled_custom_ops=set(),
             max_cudagraph_capture_size=0,
         ),
-        scheduler_config=_OpenNamespace(
+        scheduler_config=SimpleNamespace(
             max_num_batched_tokens=2048,
         ),
-        attention_config=_OpenNamespace(hisparse_config=None),
-        speculative_config=None,
-        kv_transfer_config=None,
     )
 
     from vllm.config.vllm import set_current_vllm_config
@@ -261,7 +239,7 @@ class TestMxfp4MoETPU:
         assert w2_weight_scale.shape[0] == w2_weight_processed.shape[0]
 
 
-def test_device_dequant_matches_cpu_reference_bit_for_bit(device):
+def test_device_dequant_matches_cpu_reference_bit_for_bit():
     # The select-based decode must reproduce the LUT reference exactly for
     # every packed byte (all 16 x 16 nibble pairs), in fp32 and bf16.
     from vllm_torchtpu.layers.adapter.quantization.mxfp4 import (
@@ -277,8 +255,6 @@ def test_device_dequant_matches_cpu_reference_bit_for_bit(device):
 
     for out_dtype in (torch.float32, torch.bfloat16):
         expected = dequantize_mxfp4_packed(packed, scale, -1, out_dtype)
-        actual = _dequantize_mxfp4_packed_on_device(
-            packed.to(device), scale.to(device), -1, out_dtype
-        ).cpu()
+        actual = _dequantize_mxfp4_packed_on_device(packed, scale, -1, out_dtype)
         assert actual.dtype == expected.dtype
-        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+        assert torch.equal(actual, expected)

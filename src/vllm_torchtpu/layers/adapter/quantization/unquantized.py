@@ -49,9 +49,6 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
-from vllm.model_executor.layers.vocab_parallel_embedding import (
-    VocabParallelEmbedding,
-)
 from vllm.model_executor.utils import replace_parameter
 
 from vllm_torchtpu.layers.adapter import moe_routing
@@ -71,11 +68,6 @@ from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
 from vllm_torchtpu.layers.adapter.quantization.configs import (
     VllmQuantConfig,
     should_quantize_on_load,
-)
-from vllm_torchtpu.layers.adapter.quantization.fp8 import (
-    VllmFp8Config,
-    VllmFp8LinearMethodTPU,
-    VllmFp8MoEMethodTPU,
 )
 from vllm_torchtpu.layers.core.quant_methods import UNQUANTIZED, get_tpu_quant_method
 from vllm_torchtpu.logger import init_logger
@@ -198,44 +190,31 @@ class VllmUnquantizedConfig(QuantizationConfig, VllmQuantConfig):
         Returns:
             A QuantizeMethodBase implementation, or None to use defaults.
         """
-        if isinstance(layer, (LinearBase, VocabParallelEmbedding)):
+        if isinstance(layer, LinearBase):
             # Skip kv_b_proj: MLAAttention slices W_UK_T/W_UV from unquantized
             # kv_b_proj.weight and quantizes them separately after loading.
             if should_quantize_on_load(prefix) and "kv_b_proj" not in prefix.split("."):
+                from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+                    VllmFp8Config,
+                    VllmFp8LinearMethodTPU,
+                )
+
                 fp8_config = VllmFp8Config(
                     is_checkpoint_fp8_serialized=False,
                     activation_scheme="dynamic",
                 )
-                linear_cfg = (
-                    self.get_linear_config(layer)
-                    if isinstance(layer, LinearBase)
-                    else None
+                return VllmFp8LinearMethodTPU(
+                    fp8_config, self.get_linear_config(layer), prefix=prefix
                 )
-                return VllmFp8LinearMethodTPU(fp8_config, linear_cfg, prefix=prefix)
 
-            if isinstance(layer, LinearBase):
-                # TPU-native dense linear: canonical (k, n) weight layout so the
-                # forward pass is (m, k) @ (k, n) rather than vLLM's
-                # (m, k) @ (n, k).T.
-                return VllmUnquantizedLinearMethod()
-            return None
+            # TPU-native dense linear: canonical (k, n) weight layout so the
+            # forward pass is (m, k) @ (k, n) rather than vLLM's
+            # (m, k) @ (n, k).T.
+            return VllmUnquantizedLinearMethod()
 
         if isinstance(layer, RoutedExperts):
             # For MoE layers, use our custom TPU implementation
             moe_config = self.get_moe_config(layer)
-            if should_quantize_on_load(prefix):
-                if moe_config.has_bias:
-                    raise NotImplementedError(
-                        f"QUANTIZE_ON_LOAD_PREFIXES matched {prefix}, but FP8 MoE "
-                        "on-load quantization does not support expert bias"
-                    )
-                # BF16 experts are quantized to the MOE_REQUANTIZE_* format
-                # (per-channel FP8 by default) after loading.
-                fp8_config = VllmFp8Config(
-                    is_checkpoint_fp8_serialized=False,
-                    activation_scheme="dynamic",
-                )
-                return VllmFp8MoEMethodTPU(fp8_config, moe_config)
             return VllmUnquantizedFusedMoEMethod(moe_config)
 
         if isinstance(layer, Attention):

@@ -1,18 +1,4 @@
 #!/bin/bash
-# Copyright 2026 Google LLC
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 # Full evaluation flow script: supports manual and CI execution
 set -euo pipefail
 
@@ -213,7 +199,8 @@ run_lm_eval() {
     # our task definitions, not from the model: local-chat-completions leaves
     # the chat template to the server and fingerprints requests with an empty
     # tokenizer name. So they are cached per combination in the shared cache,
-    # $HF_HOME/hub (a gcsfuse bucket on kube), for every config and later run. lm-eval's own cache key leaves
+    # $HF_HOME/hub (a gcsfuse bucket on kube, the host's model cache on bare
+    # metal), for every config and later run. lm-eval's own cache key leaves
     # out --limit, --gen_kwargs and the task YAML contents, so the directory
     # name carries all of it.
     local request_spec=() skip_next=0 arg
@@ -427,22 +414,5 @@ fi
 
 
 python3 scripts/vllm/benchmarking/upload_results.py "${UPLOAD_ARGS[@]}" || echo "Warning: results upload failed"
-
-# Opt-in per step, and under the same guard as the database upload, so a PR's
-# numbers never reach the dashboard. SHAPE's topology is the slice's chips.
-if [ "${UPLOAD_TO_VLLM_CI:-0}" = "1" ] && [ "$SKIP_BENCHMARK" = "0" ] && [[ " ${UPLOAD_ARGS[*]} " != *" --skip-db-upload "* ]]; then
-    echo "=== Publishing to the ci.vllm.ai Performance tab ==="
-    topology="${SHAPE:-}"
-    topology="${topology#*/}"
-    if [[ ! "$topology" =~ ^[0-9]+(x[0-9]+)*$ ]] || [ -z "${TPU_ACCELERATOR_TYPE:-}" ] || [ -z "${WORKLOAD_IMAGE:-}" ]; then
-        echo "Warning: UPLOAD_TO_VLLM_CI needs SHAPE=<machine-type>/<topology>, TPU_ACCELERATOR_TYPE and WORKLOAD_IMAGE; not publishing"
-    else
-        python3 scripts/vllm/benchmarking/publish_perf_dashboard.py "$RESULTS_DIR" \
-            --device "$TPU_ACCELERATOR_TYPE" \
-            --chips "$(( ${topology//x/*} ))" \
-            --image "$WORKLOAD_IMAGE" ||
-            echo "Warning: ci.vllm.ai publish failed"
-    fi
-fi
 
 exit "$fail"

@@ -9,12 +9,6 @@ Two pyrefly checks gate every PR:
   in the CI image, where calls into torch, jax and vllm are checked against
   their real signatures. Its baseline is `.pyrefly-baseline-full.json`.
 
-Both checks run pyrefly through `tools/check_pyrefly_baseline.py`, which
-counts: each error needs its own baseline entry, and each entry needs its own
-error, matched on file, error kind and message. pyrefly's own baseline
-matching lets one entry cover every repeat of its message in a file, so on its
-own it would not notice a fixed error coming back.
-
 Run ruff and pyrefly through pre-commit, not from `PATH`: a `ruff` or
 `pyrefly` on `PATH` may differ from the pinned version and report different
 results.
@@ -29,15 +23,13 @@ bash tools/typecheck_full.sh
 ```
 
 Other package versions report different errors, so `tools/typecheck_full.sh`
-reruns itself inside the nightly [`vllm/vllm-torchtpu:nightly`](https://hub.docker.com/r/vllm/vllm-torchtpu/tags)
-image (built from the `--target dev` stage, which includes `--group test`
-dependencies; do not use `:latest`, which is built from `--target prod` without
-test dependencies) when started outside a container. It needs Docker, but no
-TPU.
+reruns itself inside the nightly `vllm-torchtpu-dev` image when started outside
+a container. It needs Docker, read access to the image's Artifact Registry
+project (`cloud-ullm-inference-ci-cd`) and a one-time
+`gcloud auth configure-docker us-central1-docker.pkg.dev`, but no TPU.
 
-To check against a locally built image instead (for example, when your PR
-changes dependencies), build the `dev` target locally and point the script at
-it:
+Without access to that registry, build the same image locally and point the
+script at it:
 
 ```bash
 ./docker/build_image.sh --target dev -t vllm-torchtpu-dev-local
@@ -60,33 +52,30 @@ it:
 - Dependencies without a pinned version can resolve to a newer release in a
   later build.
 
-If Buildkite's check fails but the local run passes, build the `dev` image
-locally from your branch or point `TYPECHECK_IMAGE` at a specific nightly tag
-from [Docker Hub](https://hub.docker.com/r/vllm/vllm-torchtpu/tags):
+If Buildkite's check fails but the local run passes, rerun locally in the
+exact image Buildkite used. The ":docker: Build and Push CI Image" step
+prints its tag:
 
 ```bash
-TYPECHECK_IMAGE=vllm/vllm-torchtpu:nightly-<YYYYMMDD>-<commit>-<vllm-ref> \
+TYPECHECK_IMAGE=us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/vllm-torchtpu-ci/vllm-torchtpu:<commit>-<vllm-ref> \
   bash tools/typecheck_full.sh
 ```
 
 ## Fixing a new error
 
-When either check reports a new error, it prints the file, the error kind
-and message, how many times the baseline lists that message, how many times
-pyrefly found it, and the lines. If the message was already listed, any of
-those lines can be the new one.
+When either check reports a new error:
 
 - Fix the code. Do not add new errors to either baseline.
 - Keep runtime behavior unchanged. Do not add `try`/`except` or fallback
   values to silence an error. Common fixes:
-    - `assert x is not None` directly before the use, in the same branch, when
-      setup guarantees the value.
-    - Narrow into a local variable and assert before storing it on `self`, so
-      the attribute keeps the narrow type.
-    - `typing.cast` where vLLM declares a looser type than the value the code
-      receives.
-    - Initialize a variable before a conditional block instead of relying on
-      every branch to set it.
+  - `assert x is not None` directly before the use, in the same branch, when
+    setup guarantees the value.
+  - Narrow into a local variable and assert before storing it on `self`, so
+    the attribute keeps the narrow type.
+  - `typing.cast` where vLLM declares a looser type than the value the code
+    receives.
+  - Initialize a variable before a conditional block instead of relying on
+    every branch to set it.
 - Use an own-line `# pyrefly: ignore[<error-code>]` only for false positives,
   such as narrowing an inherited attribute (`bad-override-mutable-attribute`).
   Always name the error code.
@@ -94,11 +83,10 @@ those lines can be the new one.
 ## Regenerating the baselines
 
 Regenerate the baselines only to remove entries for errors your change fixed.
-A change that fixes an error must delete its entry: an entry with no matching
-error fails the check, because it would hide the next error with the same
-message in that file. Regenerating records every current error, so first fix
-every error the checks report as not covered. Then regenerate and run
-pre-commit (pyrefly writes the files without a trailing newline):
+A stale entry does not fail the checks, but it can hide a later error with the
+same message in the same file. Regenerating records every current error, so
+first make both checks pass without it. Then regenerate and run pre-commit
+(pyrefly writes the files without a trailing newline):
 
 ```bash
 uvx pyrefly@1.3.0 check --update-baseline

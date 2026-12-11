@@ -81,7 +81,7 @@ from vllm_torchtpu.layers.core.quant_methods import MXFP4, get_tpu_quant_method
 from vllm_torchtpu.layers.core.quantization import (
     dequantize_mxfp4_packed,
     dequantize_tensor,
-    e8m0_to_fp32_bits,
+    e8m0_to_fp32,
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import synchronize_tensors
@@ -169,12 +169,14 @@ def _dequantize_mxfp4_packed_on_device(
     axis: int,
     out_dtype: torch.dtype,
 ) -> torch.Tensor:
-    """Dequantize packed FP4 weights and scales on their current device.
+    """`dequantize_mxfp4_packed`, bit for bit, without leaving the device.
 
-    Scales retain the CPU decoder's float32 bit patterns. The FP4 nibbles
-    are decoded with selects rather than a LUT gather.
+    The e8m0 scales are decoded on CPU, since `torch.ldexp` overflows on TPU
+    (see `e8m0_to_fp32`); they are 1/16 of the packed bytes. The fp4 nibbles
+    are decoded with selects rather than a LUT gather. Every product is an
+    fp4 value times a power of two, so it is exact in fp32 and in bf16.
     """
-    scale = e8m0_to_fp32_bits(scale_u8)
+    scale = e8m0_to_fp32(scale_u8.to("cpu")).to(weight_packed.device)
 
     def decode(nibble: torch.Tensor) -> torch.Tensor:
         exponent = (nibble >> 1) & 3
@@ -629,7 +631,6 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
         from vllm_torchtpu.layers.adapter.fused_moe_ep import (
             FUSED_MOE_EP_OP_ATTR,
             fused_moe_ep_unsupported_reason,
-            register_fused_scale_buffers,
             register_score_bias_buffer,
         )
 
@@ -721,7 +722,18 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
                 f"admitted layout: {reason}"
             )
             register_score_bias_buffer(layer)
-            register_fused_scale_buffers(layer)
+            # The kernel takes [E, K/block, N]; do the squeeze once here
+            # rather than per layer per step inside the compiled forward.
+            layer.register_buffer(
+                "_tpu_fused_w13_scale",
+                layer.w13_weight_scale.squeeze(2).contiguous(),
+                persistent=False,
+            )
+            layer.register_buffer(
+                "_tpu_fused_w2_scale",
+                layer.w2_weight_scale.squeeze(2).contiguous(),
+                persistent=False,
+            )
             logger.info_once(
                 "DeepSeek-V4 MXFP4 fused EP W4A8 enabled: block-%d",
                 REQUANTIZED_BLOCK_SIZE,

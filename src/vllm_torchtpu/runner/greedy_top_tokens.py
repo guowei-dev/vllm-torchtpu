@@ -1,16 +1,4 @@
-# Copyright 2026 Google LLC
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-License-Identifier: Apache-2.0
 """Greedy steps sampled from the vocabulary-parallel argmax.
 
 With ``TPU_GREEDY_TOP_TOKENS``, a step whose requests are all greedy, ask for
@@ -29,7 +17,6 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, cast
 
 import torch
-from vllm.lora.layers import LogitsProcessorWithLoRA
 
 from vllm_torchtpu.logger import init_logger
 
@@ -59,15 +46,7 @@ def resolve_head_owner(model: torch.nn.Module, dp_lockstep: bool) -> torch.nn.Mo
     for module in model.modules():
         processor = getattr(module, "logits_processor", None)
         head = getattr(module, "lm_head", None)
-        # vLLM's LoRA wrappers forward attribute lookups to the layer they
-        # wrap, so checking the instance would find the base layer's
-        # get_top_tokens and drop the wrapper's change to the logits. Checking
-        # the class makes such a wrapper fail here; top_tokens handles the
-        # LoRA one.
-        has_top_tokens = isinstance(processor, LogitsProcessorWithLoRA) or hasattr(
-            type(processor), "get_top_tokens"
-        )
-        if has_top_tokens and hasattr(head, "shard_indices"):
+        if hasattr(processor, "get_top_tokens") and hasattr(head, "shard_indices"):
             break
     else:
         raise NotImplementedError(
@@ -95,15 +74,8 @@ def resolve_head_owner(model: torch.nn.Module, dp_lockstep: bool) -> torch.nn.Mo
 def top_tokens(owner: torch.nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
     """The greedy token of each row, ``[rows, 1]`` int64 like
     ``torch.argmax(logits, dim=-1, keepdim=True)``."""
-    processor = cast(
-        "LogitsProcessor | LogitsProcessorWithLoRA", owner.logits_processor
-    )
+    processor = cast("LogitsProcessor", owner.logits_processor)
     head = cast("VocabParallelEmbedding", owner.lm_head)
-    if isinstance(processor, LogitsProcessorWithLoRA):
-        # The LoRA wrapper has no get_top_tokens, so the call would reach the
-        # base layer and drop the lm_head LoRA delta. Take the argmax of the
-        # wrapper's logits, which include the delta.
-        return torch.argmax(processor(head, hidden_states), dim=-1, keepdim=True)
     tokens = processor.get_top_tokens(head, hidden_states)
     return tokens.to(torch.int64).view(-1, 1)
 

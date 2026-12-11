@@ -29,7 +29,9 @@ PAGE_SIZE = 128
 KV_PACKING = 2
 KV_LENS = (1, 129, 70, 300, 128, 600)
 
-_DECODE_BLOCKS = configs.BlockSizes(bq_sz=1, bq_c_sz=1, bkv_sz=256, batch_size=8)
+_DECODE_BLOCKS = configs.BlockSizes(
+    bq_sz=1, bq_c_sz=1, bkv_sz=256, batch_size=8, n_buffer=3
+)
 
 _LAYOUTS = [configs.KVLayout.HEAD_ALONG_SUBLANE]
 

@@ -1,16 +1,4 @@
-# Copyright 2026 Google LLC
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-License-Identifier: Apache-2.0
 """Checks staged patch execution without importing the TPU runtime."""
 
 import contextlib
@@ -229,24 +217,24 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_dcp_fine_prefix_hits",
         "_patch_vllm_mamba_split_scheduler_block_size",
         "_patch_vllm_offloading_config_build",
-        "_patch_vllm_offload_all_ranks_kv_bytes",
-        "_patch_vllm_offload_fine_prefix_alignment",
         "_patch_vllm_hybrid_kv_load_failure_recovery",
-        "_patch_vllm_abort_on_preemption",
-        "_patch_vllm_raiden_pd_completion",
         "_patch_vllm_same_step_prefix_hits",
+        "patch_disable_eagle_block_drop",
         "_patch_vllm_merge_multimodal_embeddings",
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]
     )
     assert stages["model_load"] == [
+        "maybe_patch_qwen2_5_vl",
         "maybe_patch_qwen3_vl",
         "maybe_patch_qwen3_next",
-        "maybe_patch_qwen2",
-        "maybe_patch_qwen3_5_attn_moe_overlap",
     ]
     assert "patch_moe_expert_write_staging" in stages["worker_init"]
+    for names in (stages["platform_activation"], stages["worker_init"]):
+        assert names.index("_patch_vllm_force_v1_runner_tpu") < names.index(
+            "_patch_vllm_config_triton_tpu"
+        )
 
 
 def test_plugin_import_sets_environment_before_jax():

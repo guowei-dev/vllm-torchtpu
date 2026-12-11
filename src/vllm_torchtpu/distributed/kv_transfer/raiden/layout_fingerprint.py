@@ -1,16 +1,4 @@
-# Copyright 2026 Google LLC
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-License-Identifier: Apache-2.0
 """Physical-layout identity used by raw Raiden FA transfers.
 
 The Stage-3 data path copies PjRt bytes without materializing a logical torch
@@ -35,11 +23,9 @@ from .pool_manifest import (
     TAG_GDN_CONV,
     TAG_GDN_SSM,
     TAG_MLA_NOPE,
-    TAG_MLA_ROPE,
     PoolManifest,
-    gdn_state_unit_bytes,
 )
-from .tags import class_tag, libtpu_key
+from .tags import class_tag
 
 
 def _row_major_minor_to_major(rank: int) -> tuple[int, ...]:
@@ -180,29 +166,24 @@ def measured_fa_layout_fingerprint(
         )
 
     version = package_version or importlib.metadata.version
-    payload: dict[str, Any] = {
+    payload = {
         "schema": FA_LAYOUT_FINGERPRINT_SCHEMA,
         "torch_tpu": version("torch_tpu"),
-        "libtpu": libtpu_key(package_version),
+        "libtpu": version("libtpu"),
         "minor_to_major": list(minor_to_major),
         "tiles": [list(tile) for tile in tiles],
         "element_size_in_bits": element_bits,
         "kv_layout": kv_layout,
         # GDN conv state layout version.  Both sides of a disagg pair must
-        # agree: the byte-span convention (segment-major Q/K, or the QK
-        # pair-blocked spans an older build may still emit) is baked into
-        # the transfer plan, and the geometries are size-identical, so a
-        # mixed pair would not otherwise fail closed.  The controller
-        # compares fingerprints before emitting a plan.
+        # agree: the byte-span convention (pair-blocked whole-token QK
+        # spans vs the legacy split Q/K) is baked into the transfer plan,
+        # and the geometries are size-identical, so a mixed pair would not
+        # otherwise fail closed.  The controller compares fingerprints
+        # before emitting a plan.
         "gdn_conv_layout": (
             "qk-pair-v1" if tpu_envs.TPU_GDN_CONV_QK_PAIR_LAYOUT else "legacy-split-qk"
         ),
     }
-    # The conv and SSM state dtypes are not visible in the layout version or
-    # the FA geometry, so a peer on another state dtype would otherwise pair.
-    unit_bytes = gdn_state_unit_bytes(manifest)
-    if unit_bytes:
-        payload["gdn_state_unit_bytes"] = unit_bytes
     return canonical_layout_fingerprint(payload), payload
 
 
@@ -244,7 +225,7 @@ def measured_kimi_k3_layout_fingerprint(
     payload: dict[str, Any] = {
         "schema": KIMI_K3_LAYOUT_FINGERPRINT_SCHEMA,
         "torch_tpu": version("torch_tpu"),
-        "libtpu": libtpu_key(package_version),
+        "libtpu": version("libtpu"),
         # The planner splits at destination page boundaries, so Kimi compares
         # physical rows independent of the role's page size.
         "layouts": _measure_packed_row_layouts(
@@ -276,7 +257,7 @@ def measured_kimi_k3_layout_fingerprint(
     if set(state_layouts) != {TAG_GDN_CONV, TAG_GDN_SSM}:
         raise ValueError("Kimi layout requires gdn.conv and gdn.ssm pools")
     payload["gdn_state_layouts"] = state_layouts
-    payload["gdn_conv_layout"] = "kda-rank-blocked-tap-qkv-head-dim-fp32-v1"
+    payload["gdn_conv_layout"] = "kda-rank-blocked-tap-qkv-head-dim-bf16-v1"
     payload["state_fragment_heads"] = int(state_fragment_heads)
     return canonical_layout_fingerprint(payload), payload
 
@@ -311,7 +292,7 @@ def measured_glm_layout_fingerprint(
     payload = {
         "schema": GLM_MLA_LAYOUT_FINGERPRINT_SCHEMA,
         "torch_tpu": version("torch_tpu"),
-        "libtpu": libtpu_key(package_version),
+        "libtpu": version("libtpu"),
         "page_tokens": int(page_tokens),
         "layouts": layouts,
     }
@@ -336,7 +317,7 @@ def measured_dsv4_layout_fingerprint(
     payload = {
         "schema": DSV4_LAYOUT_FINGERPRINT_SCHEMA,
         "torch_tpu": version("torch_tpu"),
-        "libtpu": libtpu_key(package_version),
+        "libtpu": version("libtpu"),
         "layouts": layouts,
     }
     return canonical_layout_fingerprint(payload), payload
@@ -399,12 +380,7 @@ def _measure_packed_row_layouts(
         rows, width = shape[1], shape[-1]
         packing = 1 if word_rows else shape[2]
         if page_tokens is not None:
-            if tag == TAG_MLA_NOPE:
-                page_rows_tokens = rows
-            elif word_rows and tag == TAG_MLA_ROPE:
-                page_rows_tokens = rows * (page_tokens // rows) if rows else 0
-            else:
-                page_rows_tokens = rows * packing
+            page_rows_tokens = rows if tag == TAG_MLA_NOPE else rows * packing
             if page_rows_tokens != page_tokens:
                 raise RuntimeError(
                     f"{pool.tag} page geometry {rows}x{packing} does not "

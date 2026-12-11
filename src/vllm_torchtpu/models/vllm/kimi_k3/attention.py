@@ -1,16 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
 """Kimi MLA and KDA layers for TPU."""
 
 from __future__ import annotations
@@ -599,7 +588,6 @@ class KimiDeltaAttention(nn.Module, MambaBase):
             lower_bound=self.gate_lower_bound,
             eps=config.rms_norm_eps,
             vllm_config=vllm_config,
-            num_spec_tokens=self.num_spec_tokens,
         )
 
         context = vllm_config.compilation_config.static_forward_context
@@ -813,18 +801,17 @@ class KimiDeltaAttention(nn.Module, MambaBase):
             raise NotImplementedError(
                 "KDA does not support PCP streaming prefill with the unified KV pool"
             )
+        if metadata.mamba_slot_read_offsets is not None:
+            # Speculative verify needs per-window state checkpoints; the
+            # pooled gather/scatter path keeps a single state per block.
+            raise NotImplementedError(
+                "Speculative decoding is not supported with pooled KDA"
+            )
         state_indices = metadata.mamba_state_indices
         if state_indices is None:
             raise RuntimeError(
                 "Pooled KDA requires mamba_state_indices in the attention metadata"
             )
-        # AttentionMetadata also describes the JAX-side representation. The
-        # builder supplies Torch tensors here, before the Torch-to-JAX bridge.
-        window_distribution = cast(
-            torch.Tensor | None, metadata.mamba_request_distribution
-        )
-        slot_read_offsets = cast(torch.Tensor | None, metadata.mamba_slot_read_offsets)
-        ckpt_indices = cast(torch.Tensor | None, metadata.mamba_ckpt_indices)
         return self.pooled_kda_op(
             mixed_qkv,
             raw_gate,
@@ -839,7 +826,4 @@ class KimiDeltaAttention(nn.Module, MambaBase):
             cast(torch.Tensor, state_indices),
             cast(torch.Tensor, metadata.seq_lens),
             cast(torch.Tensor, metadata.request_distribution),
-            window_distribution,
-            slot_read_offsets,
-            ckpt_indices,
         )
